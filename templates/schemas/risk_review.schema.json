@@ -1,0 +1,199 @@
+{
+  "$defs": {
+    "AuditCode": {
+      "description": "Auditor reason codes: every ``RiskCheckCode`` value plus agent-only codes.\n\nSharing values with ``RiskCheckCode`` lets the deck put \"the auditor said X\"\nnext to \"the engine said Y\" per order.",
+      "enum": [
+        "strategy_active",
+        "paper_environment",
+        "data_fresh",
+        "market_session_valid",
+        "order_quantity_valid",
+        "symbol_in_universe",
+        "position_limit",
+        "gross_exposure",
+        "net_exposure",
+        "single_order_notional",
+        "buying_power",
+        "short_buying_power",
+        "turnover_limit",
+        "no_duplicate_intent",
+        "strategy_not_suspended",
+        "kill_switch_clear",
+        "reconciliation_healthy",
+        "max_positions",
+        "min_price",
+        "min_market_cap",
+        "daily_order_cap",
+        "us_listed_only",
+        "reduce_only_mode",
+        "event_risk",
+        "liquidity",
+        "concentration",
+        "gap_risk",
+        "other"
+      ],
+      "title": "AuditCode",
+      "type": "string"
+    },
+    "KillCode": {
+      "enum": [
+        "unexplained_broker_activity",
+        "systemic_market_event",
+        "reconciliation_break",
+        "repeated_execution_errors",
+        "other"
+      ],
+      "title": "KillCode",
+      "type": "string"
+    },
+    "OrderVerdict": {
+      "additionalProperties": false,
+      "properties": {
+        "audit_codes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AuditCode"
+          },
+          "title": "Audit Codes",
+          "type": "array"
+        },
+        "intent_id": {
+          "minLength": 1,
+          "title": "Intent Id",
+          "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "maxLength": 280,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "maxLength": 1000,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Why this decision: the argument, the evidence weighed, what would change it. Display-only; recorded in the reasoning ledger.",
+          "title": "Rationale"
+        },
+        "shrink_qty": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Shrink Qty"
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict"
+        }
+      },
+      "required": [
+        "intent_id",
+        "verdict"
+      ],
+      "title": "OrderVerdict",
+      "type": "object"
+    },
+    "Verdict": {
+      "enum": [
+        "approve",
+        "shrink",
+        "reject"
+      ],
+      "title": "Verdict",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "activate_kill_switch": {
+      "default": false,
+      "title": "Activate Kill Switch",
+      "type": "boolean"
+    },
+    "kill_code": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KillCode"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "kill_note": {
+      "anyOf": [
+        {
+          "maxLength": 280,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Kill Note"
+    },
+    "kill_rationale": {
+      "anyOf": [
+        {
+          "maxLength": 1000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Why this decision: the argument, the evidence weighed, what would change it. Display-only; recorded in the reasoning ledger.",
+      "title": "Kill Rationale"
+    },
+    "summary": {
+      "anyOf": [
+        {
+          "maxLength": 1500,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Cycle-level reasoning: what you looked at, what mattered, what you decided overall. Display-only; recorded in the reasoning ledger.",
+      "title": "Summary"
+    },
+    "verdicts": {
+      "items": {
+        "$ref": "#/$defs/OrderVerdict"
+      },
+      "minItems": 1,
+      "title": "Verdicts",
+      "type": "array"
+    }
+  },
+  "required": [
+    "verdicts"
+  ],
+  "title": "RiskReview",
+  "type": "object"
+}
