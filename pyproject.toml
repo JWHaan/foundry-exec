@@ -1,7 +1,15 @@
 [project]
-name = "foundry-reusable-kit"
-version = "1.0.0"
-description = "Agent seat templates and fail-closed trading skills from Foundry (Moomoo x Qoder)"
+name = "foundry-exec"
+version = "2.0.0"
+description = "Fail-closed execution layer for trading strategies and agents: bring your own strategy and broker"
+readme = "README.md"
+authors = [{ name = "Han Jia Wei" }]
+keywords = ["trading", "execution", "risk", "reconciliation", "ai-agents", "alpaca", "paper-trading"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Topic :: Office/Business :: Financial :: Investment",
+]
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = []
@@ -13,8 +21,14 @@ dev = ["pytest>=8"]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
+[project.urls]
+Repository = "https://github.com/JWHaan/foundry-submission"
+
+[project.scripts]
+foundry-exec = "foundry_exec.cli:main"
+
 [tool.setuptools]
-packages = ["skills"]
+packages = ["foundry_exec", "foundry_exec.core", "foundry_exec.brokers"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
