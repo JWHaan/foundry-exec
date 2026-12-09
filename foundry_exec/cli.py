@@ -78,7 +78,9 @@ class _NoStrategy:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry-exec", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(
+        prog="foundry-exec", description="Run your strategy through a fail-closed execution layer."
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("demo", help="offline multi-day demo with a paper simulator")
     sub.add_parser("check", help="read-only Alpaca paper connectivity check")
