@@ -1,34 +1,139 @@
-# Foundry reusable kit
+# foundry-exec
 
-Four Qoder Cloud agent seats and three fail-closed trading skills, taken from Foundry's
-entry to the Moomoo x Qoder AI Trading Agent Challenge. Clone it, run the offline demo,
-then build the agent definitions for your own Qoder account.
+**A fail-closed execution layer for trading strategies and agents. Bring your own
+strategy and broker.**
 
-The one rule the kit is built around: **agents decide what, code decides whether.** The
-LLM seats give judgments. Deterministic code sizes orders, enforces limits, writes a
-claim before any order leaves, and reconciles against the broker before trusting
-anything.
+Your strategy decides *what* the book should hold. This package decides *whether* each
+order may go. It came out of Foundry, a multi-agent system built for the Moomoo x Qoder
+AI Trading Agent Challenge, where the rule was: **agents decide what, code decides
+whether.**
 
-Python 3.11+, standard library only. Tests need `pytest`.
+What you get around your strategy:
+
+| Guarantee | How |
+|---|---|
+| Your strategy never sizes or sends an order | It returns target weights. Code sizes every order. |
+| A bug can stop trading, never trade past limits | Bad output (NaN, unknown symbol, an exception) means no orders that session. Hard limits on position size, gross and net exposure, order size, turnover and order count. |
+| No order is ever sent twice | A durable claim is written *before* each broker call and never released, even on a crash or timeout. |
+| Unclear replies are never retried | A timeout is recorded `uncertain`; reconciliation finds the order by its intent id. |
+| The broker is the source of truth | The ledger is reconciled before and after every session. An unexplained break **suspends**; an order nobody authorised **kills**. |
+| Only a human clears a halt | `foundry-exec resume --by NAME --reason WHY`. Automation can raise a halt, never lower one. |
+| Optional AI reviewers can only remove risk | Vetoes, a 1.0 / 0.5 / 0.0 book scale, shrinking or rejecting orders. Anything else fails closed. |
+
+Python 3.11+, **no dependencies** (standard library only). Paper trading only. Not investment advice.
+
+## Install
+
+```bash
+pip install "git+https://github.com/JWHaan/foundry-submission#subdirectory=reusable"
+foundry-exec demo     # five simulated trading days, offline, no keys
+```
+
+The demo injects the failures that matter (a lost broker reply, a crashed data source,
+an order nobody placed) and shows the engine handle each one.
+
+## Bring your own strategy
+
+A strategy is any class with a `name`, a `universe` and a `target_weights` method that
+returns signed weights of book value:
+
+```python
+# my_strategy.py
+from foundry_exec import StrategyContext
+
+class Momentum:
+    name = "momentum-v1"
+    universe = ("AAPL", "MSFT", "NVDA", "AMZN", "GOOGL")
+
+    def target_weights(self, ctx: StrategyContext) -> dict[str, float]:
+        weights = {}
+        for symbol in self.universe:
+            closes = ctx.history(symbol, 20)      # daily closes before today, oldest first
+            if len(closes) == 20 and closes[-1] > closes[0]:
+                weights[symbol] = 0.04            # 4% long; negative weights are shorts
+        return weights                            # anything held but not listed is closed
+```
+
+`ctx` also gives you `session`, `now`, `book_value`, `positions`, `prices` and
+`weight(symbol)`. Two ready-made strategies live in `foundry_exec.examples`
+(`EqualWeight`, `SmaTrend`).
+
+### Run it on Alpaca paper trading
+
+[Alpaca](https://alpaca.markets) paper accounts are free. Create one, copy the paper keys, then:
+
+```bash
+export APCA_API_KEY_ID=...  APCA_API_SECRET_KEY=...
+foundry-exec check                                   # read-only: account, positions, a quote
+foundry-exec init   --state ./state                  # adopt the account as the ledger baseline
+foundry-exec run    --state ./state --strategy my_strategy.py:Momentum \
+                    --data closes.csv --dry-run      # plan and price, send nothing
+foundry-exec run    --state ./state --strategy my_strategy.py:Momentum --data closes.csv
+foundry-exec status --state ./state                  # halt state + recent events
+```
+
+- `--data` is a CSV of `date,symbol,close` feeding `ctx.history()`. Leave it out if your
+  strategy doesn't need history, or implement `MarketData` to load from anywhere.
+- `--limits limits.json` overrides any `RiskLimits` field, e.g.
+  `{"max_position_weight": 0.03, "max_order_notional": 5000}`.
+- Run once per trading day while the market is open (cron, systemd timer, GitHub Actions).
+  Rerunning within a session is safe: claimed orders are never resent and dust trades
+  below the minimum order size are skipped.
+- The trading host is fixed to Alpaca's **paper** endpoint and cannot be changed.
+
+### Use it as a library, with any broker
+
+```python
+from foundry_exec import Engine, StateStore
+from foundry_exec.brokers.paper import PaperBroker   # or AlpacaPaperBroker, MoomooBroker
+
+engine = Engine(Momentum(), PaperBroker(prices={"AAPL": 230.0, "MSFT": 440.0}),
+                StateStore("./state"))
+engine.initialise()                  # once per state folder
+print(engine.run_session().summary())
+```
+
+Any other broker needs four things (see `foundry_exec/broker.py`): an `account_id`, and
+`snapshot(session)`, `quotes(symbols)` and `place(order)`. `place` must tag the order
+with `order.intent.intent_id` and must never retry. That is the whole contract.
+
+### Add an AI reviewer (optional)
+
+```python
+from foundry_exec import JsonReviewer
+
+reviewer = JsonReviewer(lambda prompt: my_llm(prompt))   # any text-in, text-out call
+engine = Engine(Momentum(), broker, StateStore("./state"), reviewer=reviewer)
+```
+
+The model sees the targets and the sized orders and replies in JSON. It can veto names,
+halve or zero the book, pause, or shrink and reject orders. It cannot add a name, grow an
+order or exceed a limit, and malformed output pauses the session or rejects the order.
 
 ## What's inside
 
 ```
 reusable/
-├── templates/
-│   ├── agents/            four seat cards (role, boundaries, inputs, outputs, tools,
-│   │                      pinned prompt) + the exact Qoder agent configs
-│   └── schemas/           JSON Schemas for each seat's submit tool
-├── skills/
-│   ├── skill_recon_guard.py         ledger vs broker → CLEAN / SUSPEND / KILL
-│   ├── skill_wal_order_gate.py      plan → audit → limits → price → claim → send once
-│   └── skill_moomoo_mcp_adapter.py  strict Moomoo MCP paper wrapper
-├── examples/              fake Moomoo server + a full mock cycle
-├── tools/
-│   ├── build_definitions.py   templates → Qoder agent definitions (no network)
-│   └── sync_templates.py      keeps templates identical to Foundry's deployed seats
-└── tests/                 56 tests
+├── foundry_exec/
+│   ├── engine.py        the session runner: guard → strategy → reviewer → gate → guard
+│   ├── strategy.py      Strategy protocol, StrategyContext, output validation, market data
+│   ├── broker.py        Broker protocol (4 members)
+│   ├── review.py        Reviewer protocol, ApproveAll, JsonReviewer
+│   ├── store.py         state folder: claims, ledger, halts, event log (SQLite)
+│   ├── brokers/         paper simulator, Alpaca paper (REST), Moomoo paper (MCP)
+│   ├── core/            recon guard, write-ahead order gate, Moomoo adapter
+│   ├── examples.py      EqualWeight, SmaTrend
+│   ├── demo.py          the five-day offline demo
+│   └── cli.py           foundry-exec
+├── templates/           Foundry's four Qoder agent seats + JSON Schemas
+├── examples/            fake Moomoo server + the original mock cycle
+├── skills/              compatibility imports for the old module paths
+└── tests/               100 tests
 ```
+
+## Using Foundry's Qoder agent seats (Moomoo)
+
+The four LLM seats Foundry ran in the competition are here as templates:
 
 | Seat | Card | Decides | Model | Tools |
 |---|---|---|---|---|
@@ -41,17 +146,9 @@ Every seat: MCP default deny, real-money and crypto order tools explicitly denie
 built-in tools off, no skills, no child agents. Only the Executor holds a trade-scoped
 vault.
 
-## Quickstart
+### Build the four agent definitions (seconds)
 
-### 1. See it work, offline (about a minute)
-
-```bash
-cd reusable
-python -m examples.mock_cycle
-python -m pytest            # needs pytest
-```
-
-### 2. Build the four agent definitions (seconds)
+From a clone of this repository, inside `reusable/`:
 
 ```bash
 python tools/build_definitions.py
@@ -61,7 +158,7 @@ This writes `build/<seat>.definition.json`: the seat config, the pinned prompt a
 `system`, and the submit tool with its JSON Schema. Inside the Foundry repository a test
 checks that these are identical to the definitions deployed for the competition.
 
-### 3. Create the agents in Qoder Cloud (a few minutes)
+### Create the agents in Qoder Cloud (a few minutes)
 
 Review each file first: creating an agent sends its prompt and schema to Qoder. Then
 create each one with the endpoint Foundry's own deployer uses:
@@ -81,10 +178,10 @@ version. Then set up two Moomoo vaults:
 
 Never share one vault between the two roles.
 
-### 4. Wire your orchestrator (longer, and yours to write)
+### Wire your own orchestrator, or use the engine
 
-The kit does not include a session runner. Foundry's lives in `src/foundry/ops/cycle.py`
-and `src/foundry/cloud/runner.py` and is specific to Foundry. Your orchestrator needs to:
+`foundry_exec.Engine` with `MoomooBroker` runs the code side of the cycle for you; plug
+your seats in as a `Reviewer`. If you write your own orchestrator instead, it needs to:
 
 1. run each seat in its **own session** with the inputs listed on its card;
 2. validate each submission against its schema, plus the card's cross-field rules;
@@ -134,12 +231,12 @@ Executor          ·      ●       ·       ·          ●         ask ✓    
 ● allowed   · default deny   ✕ explicitly denied   ask = each call confirmed by code
 ```
 
-## The skills
+## The safety core
 
-### `skill_recon_guard.py`
+### `foundry_exec.core.recon` (was `skills/skill_recon_guard.py`)
 
 ```python
-from skills.skill_recon_guard import ReconGuard, SessionCalendar, Verdict
+from foundry_exec.core.recon import ReconGuard, SessionCalendar, Verdict
 
 guard = ReconGuard(SessionCalendar({date(2026, 11, 27): time(13, 0)}))
 result = guard.check(ledger_state, broker_state, now)
@@ -162,7 +259,7 @@ if result.verdict is not Verdict.CLEAN:
   - **financing**, once per ET date, when nothing filled and
     `|delta| ≤ $0.50 + short notional × 10%/yr × days`.
 
-### `skill_wal_order_gate.py`
+### `foundry_exec.core.gate` (was `skills/skill_wal_order_gate.py`)
 
 ```python
 gate = OrderGate(RiskLimits(), ClaimLog("claims.sqlite"), acc_id="...")
@@ -195,7 +292,7 @@ allow, why = gate.confirm("sim_trade_input_order", executor_tool_arguments)
   the broker call and is never released. A timeout is recorded as `uncertain` and never
   retried. Only reconciliation decides what happened.
 
-### `skill_moomoo_mcp_adapter.py`
+### `foundry_exec.core.moomoo_adapter` (was `skills/skill_moomoo_mcp_adapter.py`)
 
 ```python
 adapter = MoomooPaperAdapter(my_mcp_client.call_tool, acc_id="...")
@@ -250,6 +347,8 @@ built definitions with the deployment registry. In a standalone copy both are sk
 | Adapter parsing of positions, cash and order history | matches the shapes observed live on 2026-11-19 |
 | Adapter's `sim_trade_input_order` success shape (`data.order_id`) | **not verified** here; Foundry places orders through the Executor seat. Anything else is reported `uncertain` |
 | Moomoo order status codes beyond 2, 4 and 5 | **not observed**; classified from fill quantities |
+| `AlpacaPaperBroker` request and response shapes | follow Alpaca's documented v2 API and pass a fake-server test suite; **not yet run against a live paper account**. Run `foundry-exec check`, then `run --dry-run`, before trusting it |
+| `JsonReviewer` with a real model | prompt and parsing tested with scripted replies; output quality depends on your model |
 | Financing cap of 10%/yr | a policy choice above the competition's stated 6.0% short rate; Moomoo has not itemised the charge |
 
 Paper trading only. Nothing in this kit is investment advice.
