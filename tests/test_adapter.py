@@ -2,13 +2,13 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
-from skills.skill_moomoo_mcp_adapter import (
+from foundry_exec.core.moomoo_adapter import (
     BrokerProtocolError,
     MoomooPaperAdapter,
     ToolRefusedError,
     TransientError,
 )
-from skills.skill_recon_guard import ET, OrderState
+from foundry_exec.core.recon import ET, OrderState
 
 ORDER = {
     "acc_id": "paper-001",

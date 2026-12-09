@@ -1,9 +1,6 @@
-"""Reusable trading-agent skills from Foundry.
+"""Compatibility package: the skills now live in ``foundry_exec.core``.
 
-* ``skill_recon_guard``: fail-closed ledger-versus-broker reconciliation.
-* ``skill_wal_order_gate``: deterministic order gate with a write-ahead claim log.
-* ``skill_moomoo_mcp_adapter``: strict Moomoo MCP paper-trading wrapper.
-
-The recon guard and the order gate are single files with no dependencies beyond the
-standard library. The adapter returns the recon guard's types.
+* ``skills.skill_recon_guard`` -> ``foundry_exec.core.recon``
+* ``skills.skill_wal_order_gate`` -> ``foundry_exec.core.gate``
+* ``skills.skill_moomoo_mcp_adapter`` -> ``foundry_exec.core.moomoo_adapter``
 """

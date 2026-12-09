@@ -18,8 +18,8 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
-from skills.skill_moomoo_mcp_adapter import MoomooPaperAdapter
-from skills.skill_recon_guard import (
+from foundry_exec.core.moomoo_adapter import MoomooPaperAdapter
+from foundry_exec.core.recon import (
     ET,
     Claim,
     Fill,
@@ -29,8 +29,8 @@ from skills.skill_recon_guard import (
     Verdict,
     explain,
 )
-from skills.skill_recon_guard import Side as ReconSide
-from skills.skill_wal_order_gate import (
+from foundry_exec.core.recon import Side as ReconSide
+from foundry_exec.core.gate import (
     ClaimLog,
     Judgment,
     OrderGate,

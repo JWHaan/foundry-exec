@@ -3,7 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from skills.skill_wal_order_gate import (
+from foundry_exec.core.gate import (
     ClaimLog,
     Intent,
     Judgment,
