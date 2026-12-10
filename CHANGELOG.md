@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-10
 
 First standalone release, split out of the
 [Foundry case study](https://github.com/JWHaan/foundry-submission). Paper trading only.
@@ -72,3 +72,5 @@ First standalone release, split out of the
 
 - The Alpaca adapter has been tested only against a fake server, not a real paper
   account. The Moomoo adapter has been tested only against a fake MCP server.
+- Platforms: Linux (Ubuntu) and macOS run the whole suite in CI. Windows file locking is
+  experimental and untested.
