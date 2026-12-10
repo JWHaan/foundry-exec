@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from foundry_exec.strategy import StrategyContext
+from foundry_exec.core.strategy import StrategyContext
 
 
 @dataclass
