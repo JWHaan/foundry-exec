@@ -1,34 +1,82 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "foundry-exec"
-version = "2.0.0"
-description = "Fail-closed execution layer for trading strategies and agents: bring your own strategy and broker"
+version = "0.1.0"
+description = "Fail-closed execution layer for paper-trading strategies and agents: durable claims, send-once orders, reconciliation and human-only halt clearing."
 readme = "README.md"
-authors = [{ name = "Han Jia Wei" }]
-keywords = ["trading", "execution", "risk", "reconciliation", "ai-agents", "alpaca", "paper-trading"]
-classifiers = [
-  "Programming Language :: Python :: 3",
-  "License :: OSI Approved :: MIT License",
-  "Topic :: Office/Business :: Financial :: Investment",
-]
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Han Jia Wei" }]
+keywords = [
+  "trading",
+  "execution",
+  "paper-trading",
+  "risk",
+  "reconciliation",
+  "ai-agents",
+  "alpaca",
+  "moomoo",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Financial and Insurance Industry",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Office/Business :: Financial :: Investment",
+  "Typing :: Typed",
+]
+# The core is standard library only. Everything else is an optional extra.
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
-
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
-[project.urls]
-Repository = "https://github.com/JWHaan/foundry-submission"
+pandas = ["pandas>=2.0"]
+polars = ["polars>=1.0"]
+openai = ["openai>=1.0"]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "build>=1.2", "twine>=5"]
 
 [project.scripts]
 foundry-exec = "foundry_exec.cli:main"
 
-[tool.setuptools]
-packages = ["foundry_exec", "foundry_exec.core", "foundry_exec.brokers"]
+[project.urls]
+Repository = "https://github.com/JWHaan/foundry-exec"
+Issues = "https://github.com/JWHaan/foundry-exec/issues"
+Changelog = "https://github.com/JWHaan/foundry-exec/blob/main/CHANGELOG.md"
+"Case study" = "https://github.com/JWHaan/foundry-submission"
+
+[tool.setuptools.packages.find]
+include = ["foundry_exec", "foundry_exec.*"]
+
+[tool.setuptools.package-data]
+foundry_exec = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+xfail_strict = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["build", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "RUF"]
+ignore = ["S101", "S311", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "B"]
+"examples/**" = ["S"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["foundry_exec"]
