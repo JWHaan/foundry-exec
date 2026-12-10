@@ -22,10 +22,61 @@ regression tests replaying them are named after the incident.
 
 Python 3.11+. No runtime dependencies.
 
+## 60-second quickstart
+
+Standard library only: no accounts, keys, network or extras. `SimulatedBroker` is the
+in-memory broker that ships with the core.
+
+```bash
+pip install "git+https://github.com/JWHaan/foundry-exec"
+```
+
+<!-- readme-quickstart: tests/cli/test_readme_quickstart.py runs this block -->
+```python
+import tempfile
+from datetime import datetime
+
+from foundry_exec import ET, Engine, ManualClock, SimulatedBroker, open_state_folder
+
+
+class EqualWeight:
+    name = "equal-weight"
+    universe = ("AAPL", "MSFT", "GOOGL")
+
+    def target_weights(self, ctx):
+        return {symbol: 0.04 for symbol in self.universe}  # what to hold, not orders
+
+
+clock = ManualClock(datetime(2026, 12, 7, 10, 0, tzinfo=ET))  # a Monday, market open
+broker = SimulatedBroker(cash=100_000, prices={"AAPL": 280, "MSFT": 540, "GOOGL": 195}, clock=clock)
+claims, state = open_state_folder(tempfile.mkdtemp(), clock=clock)
+engine = Engine(EqualWeight(), broker, claims, state, clock=clock)
+engine.initialise()  # adopt the broker account as the ledger baseline
+
+print(engine.run_session().summary())  # reconcile, size, claim, send once, reconcile
+```
+
+Output:
+
+```text
+session 2026-12-07: traded
+  book value 100,000.00
+  planned 3 orders, priced 3
+  BUY      14 AAPL   limit     280.35 -> submitted sim-1001
+  BUY      20 GOOGL  limit     195.24 -> submitted sim-1002
+  BUY       7 MSFT   limit     540.66 -> submitted sim-1003
+  guard pre-trade clean
+  guard post-trade clean
+```
+
+For a whole simulated week with injected failures, see
+[Simulated week](#simulated-week).
+
 ## Contents
 
 - [Install](#install)
 - [60-second quickstart](#60-second-quickstart)
+- [Simulated week](#simulated-week)
 - [Your own strategy](#your-own-strategy)
 - [What happens in a session](#what-happens-in-a-session)
 - [Invariants](#invariants)
@@ -35,6 +86,8 @@ Python 3.11+. No runtime dependencies.
 - [Command line](#command-line)
 - [Market data](#market-data)
 - [Verification status](#verification-status)
+- [Broker status](#broker-status)
+- [Operating systems](#operating-systems)
 - [Known limitations](#known-limitations)
 - [Development](#development)
 - [Background](#background)
@@ -62,7 +115,7 @@ Optional extras. None of them is needed by the core:
 | `foundry-exec[openai]` | `foundry_exec.reviewers.openai_compat`: a reviewer over any OpenAI-compatible chat API |
 | `foundry-exec[dev]` | pytest, ruff, mypy, build, twine |
 
-## 60-second quickstart
+## Simulated week
 
 There are two ways to run the same simulated week:
 
@@ -549,6 +602,25 @@ Notes for Moomoo users:
   boolean `has_more` (and a `next_key` when it is true). A full page without one, or an
   order repeated across pages, fails the read.
 
+## Broker status
+
+| Broker | Status |
+|---|---|
+| `SimulatedBroker` (core) | **Reference implementation.** Passes the full broker conformance suite on every CI run, on Python 3.11 to 3.13. It is a simulator: it shows how the engine behaves, not how a real broker fills orders. |
+| `AlpacaPaperBroker` (REST) | **Verified against the mock protocol conformance suite; live paper API verification pending community feedback.** |
+| `MoomooPaperBroker` (MCP) | **Verified against the mock protocol conformance suite; live paper API verification pending community feedback.** |
+
+If you run an adapter against a real paper account, please open an issue with what you
+saw, whether it worked or not.
+
+## Operating systems
+
+| OS | Status |
+|---|---|
+| Linux | Tested: the whole suite runs in CI on Ubuntu, including the file lock and SQLite claim-store concurrency checks. |
+| macOS | Supported: the whole suite runs in CI on macOS (Python 3.12). |
+| Windows | **Experimental.** The run lock uses `msvcrt.locking`, which type-checks but has never run in CI. Claim-store atomicity comes from SQLite and does not depend on that lock. |
+
 ## Known limitations
 
 - **An unclaimed order kills again on every reconcile while it is visible.** The KILL
@@ -560,8 +632,7 @@ Notes for Moomoo users:
 - **Reconcile does not take the run lock.** `reconcile` and `end_of_day` only read the
   broker and record what they find, so they may run beside a session; a halt they
   raise is seen by the session before its next send.
-- **The run lock is tested on POSIX only.** On Windows it uses `msvcrt.locking`, which
-  type-checks but has not been run in CI.
+- **Windows file locking is experimental.** See [Operating systems](#operating-systems).
 - **Preflight is lenient on explainable drift.** It reports cash drift that the guard
   could explain (fees or financing within the caps) as OK, with a note such as "would
   record financing 5.819". Foundry's own preflight failed on any drift.
