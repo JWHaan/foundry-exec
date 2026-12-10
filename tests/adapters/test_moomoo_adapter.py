@@ -1,14 +1,22 @@
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Any
 
 import pytest
-from foundry_exec.core.moomoo_adapter import (
+
+from foundry_exec.adapters.moomoo import (
+    PAGE_SIZE,
+    US_MARKET,
+    AdapterError,
     BrokerProtocolError,
     MoomooPaperAdapter,
     ToolRefusedError,
     TransientError,
+    is_refusal,
 )
-from foundry_exec.core.recon import ET, OrderState
+from foundry_exec.core.broker import BrokerError
+from foundry_exec.core.calendar import ET
+from foundry_exec.core.types import OrderState
 
 ORDER = {
     "acc_id": "paper-001",
@@ -55,7 +63,7 @@ CASH = ok({"total_asset": "100259.587", "long_mv": "44793.603", "short_mv": "-29
 def test_reads_retry_transient_failures_with_backoff() -> None:
     sleeps: list[float] = []
     t = Transport(TransientError("reset"), TransientError("reset"), CASH)
-    assert adapter(t, sleeps).cash() == pytest.approx(85_078.704)
+    assert adapter(t, sleeps).cash() == Decimal("85078.704")
     assert sleeps == [0.5, 1.0] and len(t.calls) == 3
 
 
@@ -122,7 +130,7 @@ def test_positions_fail_closed_on_unverified_shapes() -> None:
         "pstn_type": 1,
     }
     (position,) = adapter(Transport(ok({"positions": [good]}))).positions()
-    assert position.quantity == -93 and position.price == pytest.approx(318.416344)
+    assert position.quantity == -93 and position.price == Decimal("318.416344")
     for bad in (
         {**good, "pstn_type": 0},
         {**good, "pstn_type": 7},
@@ -134,7 +142,8 @@ def test_positions_fail_closed_on_unverified_shapes() -> None:
 
 
 def test_cash_is_economic_cash() -> None:
-    assert adapter(Transport(CASH)).cash() == pytest.approx(100_259.587 - 44_793.603 + 29_612.72)
+    expected = Decimal("100259.587") - Decimal("44793.603") + Decimal("29612.72")
+    assert adapter(Transport(CASH)).cash() == expected
     with pytest.raises(BrokerProtocolError):
         adapter(Transport({"ret_code": 1, "ret_msg": "no"})).cash()
 
@@ -161,7 +170,121 @@ def test_orders_map_codes_and_classify_unknown_ones() -> None:
     assert [(o.order_id, o.state) for o in orders] == [
         ("1", OrderState.FILLED),
         ("2", OrderState.PARTIAL),
-        ("3", OrderState.UNKNOWN),
+        ("3", OrderState.UNKNOWN_UNFILLED),
     ]
     with pytest.raises(BrokerProtocolError):
         adapter(Transport(ok({"orders": [{**row, "cum_qty": "1"}]}))).orders(date(2026, 11, 24))
+
+
+# -- ret_code on writes: only known refusals are definitive ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("backend business error", "rejected_by_broker"),  # observed live, 2026-11-24
+        ("Insufficient buying power", "rejected_by_broker"),
+        ("Market is closed", "rejected_by_broker"),
+        ("Request timeout", "uncertain"),  # the order may exist
+        ("gateway error", "uncertain"),
+        ("Insufficient buying power (request timed out)", "uncertain"),  # unclear wins
+        ("some message nobody has seen", "uncertain"),
+        ("", "uncertain"),
+        (None, "uncertain"),
+    ],
+)
+def test_nonzero_ret_code_is_uncertain_unless_a_known_refusal(
+    message: str | None, expected: str
+) -> None:
+    t = Transport({"ret_code": -1, "ret_msg": message})
+    result = adapter(t).place_limit_order(ORDER)
+    assert result.status == expected and t.calls == ["sim_trade_input_order"]
+    assert result.order_id is None and "ret_code -1" in result.message
+    assert is_refusal(message) is (expected == "rejected_by_broker")
+
+
+# -- reads: every failure is a BrokerError ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "failure", [TimeoutError("read timed out"), ConnectionError("refused"), RuntimeError("mcp")]
+)
+def test_any_transport_failure_on_a_read_is_a_broker_error(failure: Exception) -> None:
+    t = Transport(failure)
+    with pytest.raises(AdapterError, match=type(failure).__name__) as raised:
+        adapter(t).cash()
+    assert isinstance(raised.value, BrokerError) and raised.value.__cause__ is failure
+    assert t.calls == ["sim_trade_cash_info"]  # only TransientError is retried
+
+
+# -- order-history paging fails closed -------------------------------------------------
+
+
+def _row(order_id: int) -> dict[str, Any]:
+    created = datetime(2026, 11, 24, 15, tzinfo=UTC)
+    return {
+        "order_id": str(order_id),
+        "text": f"intent_{order_id}",
+        "symbol": "US.AAPL",
+        "side": 1,
+        "qty": "1",
+        "cum_qty": "0",
+        "avg_fill_price": "0",
+        "status": 2,
+        "create_time": int(created.timestamp() * 1e6),
+    }
+
+
+def _page(rows: list[dict[str, Any]], pagination: Any = "absent") -> dict[str, Any]:
+    reply = ok({"orders": rows})
+    if pagination != "absent":
+        reply["pagination"] = pagination
+    return reply
+
+
+SESSION = date(2026, 11, 24)
+
+
+def test_order_history_reads_every_page() -> None:
+    t = Transport(
+        _page([_row(1), _row(2)], {"has_more": True, "next_key": "k2"}),
+        _page([_row(3)], {"has_more": False}),
+    )
+    assert [o.order_id for o in adapter(t).orders(SESSION)] == ["1", "2", "3"]
+
+
+@pytest.mark.parametrize(
+    ("pages", "message"),
+    [
+        ([_page([_row(1), _row(2)], {"has_more": 1, "next_key": "k2"})], "has_more must be"),
+        ([_page([_row(1)], {"has_more": "false"})], "has_more must be"),
+        ([_page([_row(1)], ["not", "an", "object"])], "pagination must be an object"),
+        ([_page([_row(1)], {"has_more": True})], "has_more without a next_key"),
+        ([_page([_row(n) for n in range(PAGE_SIZE)])], "full order-history page"),
+        (
+            [
+                _page([_row(1), _row(2)], {"has_more": True, "next_key": "k2"}),
+                _page([_row(2)], {"has_more": False}),
+            ],
+            "repeat an order",
+        ),
+    ],
+)
+def test_order_history_paging_fails_closed(pages: list[Any], message: str) -> None:
+    with pytest.raises(BrokerProtocolError, match=message):
+        adapter(Transport(*pages)).orders(SESSION)
+
+
+def test_open_orders_from_the_lookback_are_kept_finished_ones_are_not() -> None:
+    earlier = datetime(2026, 11, 20, 15, tzinfo=UTC)
+    resting = {**_row(7), "create_time": int(earlier.timestamp() * 1e6)}
+    finished = {**resting, "order_id": "8", "status": 4, "cum_qty": "1", "avg_fill_price": "9"}
+    t = Transport(_page([resting, finished, _row(9)], {"has_more": False}))
+    assert [o.order_id for o in adapter(t).orders(SESSION)] == ["7", "9"]
+
+
+def test_market_is_pinned_to_the_us() -> None:
+    for market in (1, 200, "100", True):
+        with pytest.raises(ValueError, match="US"):
+            MoomooPaperAdapter(Transport(), acc_id="paper-001", market=market)  # type: ignore[arg-type]
+    assert MoomooPaperAdapter(Transport(), acc_id="paper-001").market == US_MARKET == 100
