@@ -28,7 +28,7 @@ Standard library only: no accounts, keys, network or extras. `SimulatedBroker` i
 in-memory broker that ships with the core.
 
 ```bash
-pip install "git+https://github.com/JWHaan/foundry-exec"
+pip install foundry-exec
 ```
 
 <!-- readme-quickstart: tests/cli/test_readme_quickstart.py runs this block -->
@@ -94,16 +94,14 @@ For a whole simulated week with injected failures, see
 
 ## Install
 
-foundry-exec is not on PyPI yet. Until it is, install from GitHub:
+```bash
+pip install foundry-exec
+```
+
+To install the latest `main` from GitHub instead:
 
 ```bash
 pip install "git+https://github.com/JWHaan/foundry-exec"
-```
-
-Once it is published:
-
-```bash
-pip install foundry-exec
 ```
 
 Optional extras. None of them is needed by the core:
