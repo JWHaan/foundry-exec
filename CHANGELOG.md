@@ -4,6 +4,51 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-11
+
+Fixes eight of the ten findings in [`docs/APPLICATION_REVIEW.md`](docs/APPLICATION_REVIEW.md)
+(R1 to R8), plus two storage issues. R9 and R10 are still open; see Known issues.
+Paper trading only.
+
+### Fixed
+
+- R1: risk checks no longer count the proceeds of an exit that has not filled. An
+  unconfirmed exit gives no net capacity or buying power to a later entry in the same
+  batch.
+- R2: overlapping commands can no longer overwrite the saved simulated account with an
+  older copy. Reconcile never overwrites simulator history, and a stale save is refused.
+- R3: an order mismatch found while catching up an earlier session is kept, fails
+  preflight and suspends trading, instead of disappearing from the current verdict.
+- R4: the execution gate sends only inside regular hours, checked at send time. Orders
+  before the open, or after a close that passes while reviewers run, are not sent.
+- R5: Alpaca quotes with fractional-second or nanosecond UTC timestamps are parsed
+  instead of dropped. Naive or non-string timestamps are left out.
+- R6: `status` is read-only. It never creates missing files or folders, and opens
+  SQLite in read-only mode.
+- R7: a failed claim write is fatal (exit 1) instead of reporting `traded` with exit 0.
+  Targets with only stale quotes exit 4.
+- R8: `check` and `preflight` no longer exit 0 on setups that `run` would reject,
+  such as missing state, a missing strategy or an open break.
+- Fill quantities are compared and stored as exact `Decimal`; the stores no longer cast
+  to floating point.
+- `commit_fills` is atomic: a failure part-way through a batch rolls back the whole
+  batch. Concurrent state writers no longer hit `SQLITE_BUSY`.
+
+### Known issues
+
+- R9: a fill recovered late (its session's end-of-day reconcile was skipped) loses its
+  fee, and the next reconcile can suspend the engine. The halt is conservative; resume
+  it after checking the fee. Running `reconcile --end-of-day` every session avoids it.
+- R10: a custom auditor called on a chunk of orders still receives every position and
+  price in the account, not only those for its chunk. The built-in OpenAI-compatible
+  reviewer sends only the orders.
+
+### Documentation
+
+- `docs/APPLICATION_REVIEW.md` and its offline replay, `python -m docs.review_replay`.
+- README: the "Your own strategy" snippet runs as pasted, and the command line section
+  says `run` trades only during US regular hours.
+
 ## [0.1.0] - 2026-12-10
 
 First standalone release, split out of the
