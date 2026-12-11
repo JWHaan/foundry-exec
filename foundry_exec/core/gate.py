@@ -32,7 +32,12 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from types import MappingProxyType
 
 from foundry_exec.core.calendar import SessionCalendar
-from foundry_exec.core.claims import ClaimRecord, ClaimStorageError, ClaimStore
+from foundry_exec.core.claims import (
+    ClaimRecord,
+    ClaimStorageError,
+    ClaimStore,
+    bulk_latest_statuses,
+)
 from foundry_exec.core.review import GROSS_SCALES, AuditAction, JudgeDecision, OrderVerdict
 from foundry_exec.core.types import (
     CENT,
@@ -303,7 +308,7 @@ class OrderGate:
         confirmed_cash = _d(cash) if cash is not None else None
         reserved_cash = ZERO
         session_counts: dict[date, int] = {}
-        turnover = ZERO
+        session_turnover: dict[date, Decimal] = {}
         allowed: list[Intent] = []
         rejected: dict[str, str] = {}
 
@@ -326,7 +331,19 @@ class OrderGate:
         for intent in ordered:
             try:
                 if intent.session not in session_counts:
-                    session_counts[intent.session] = len(self.claims.claims(intent.session))
+                    prior_claims = self.claims.claims(intent.session)
+                    session_counts[intent.session] = len(prior_claims)
+                    statuses = bulk_latest_statuses(
+                        self.claims, [c.intent_id for c in prior_claims]
+                    )
+                    session_turnover[intent.session] = sum(
+                        (
+                            c.quantity * c.limit_price
+                            for c in prior_claims
+                            if statuses.get(c.intent_id) is not SubmitStatus.REJECTED_BY_BROKER
+                        ),
+                        ZERO,
+                    )
                 reason = None
                 before_qty = projected.get(intent.symbol, 0)
                 after_qty = before_qty + intent.side.sign * intent.quantity
@@ -374,7 +391,7 @@ class OrderGate:
                     reason = "net_exposure"
                 elif needs_cash:
                     reason = "buying_power"
-                elif (turnover + intent.notional) / book > max_turnover:
+                elif (session_turnover[intent.session] + intent.notional) / book > max_turnover:
                     reason = "turnover"
             except Exception as exc:
                 reason = _err(exc)
@@ -386,7 +403,7 @@ class OrderGate:
             pessimistic = after_pess
             if not reduces and intent.side is Side.BUY:
                 reserved_cash += intent.notional
-            turnover += intent.notional
+            session_turnover[intent.session] += intent.notional
             session_counts[intent.session] += 1
         return Decision(tuple(allowed), MappingProxyType(rejected))
 

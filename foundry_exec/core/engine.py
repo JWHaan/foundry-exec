@@ -39,7 +39,12 @@ from typing import Any
 
 from foundry_exec.core.broker import Broker, BrokerError
 from foundry_exec.core.calendar import SessionCalendar, us_equities
-from foundry_exec.core.claims import ClaimStorageError, ClaimStore, SQLiteClaimStore
+from foundry_exec.core.claims import (
+    ClaimStorageError,
+    ClaimStore,
+    SQLiteClaimStore,
+    bulk_latest_statuses,
+)
 from foundry_exec.core.data import InMemoryMarketData, MarketData
 from foundry_exec.core.gate import OrderGate, RiskLimits, SendOutcome
 from foundry_exec.core.recon import (
@@ -67,6 +72,7 @@ from foundry_exec.core.store import EngineState, EngineStatus, HaltState, StateE
 from foundry_exec.core.strategy import Strategy, StrategyContext, validate_targets
 from foundry_exec.core.types import (
     ZERO,
+    BrokerOrder,
     BrokerSnapshot,
     Clock,
     Quote,
@@ -92,6 +98,7 @@ class CatchUp:
     fills: tuple[Fill, ...] = ()
     unmatched: tuple[str, ...] = ()  # broker order ids with no claim of ours
     breaks: tuple[tuple[date, Break], ...] = ()  # historical order integrity breaks
+    orders: tuple[BrokerOrder, ...] = ()  # filled orders caught up (fee evidence)
 
 
 NO_CATCH_UP = CatchUp()
@@ -333,6 +340,7 @@ class Engine:
         fills: list[Fill] = []
         unmatched: list[str] = []
         breaks: list[tuple[date, Break]] = []
+        orders: list[BrokerOrder] = []
         for day in days:
             snapshot = self._read_snapshot(day)
             if snapshot.account_id != account:
@@ -340,6 +348,8 @@ class Engine:
             ledger = self.state.ledger(self.claims).with_fills(fills)
             recon = self.guard.reconcile(ledger, snapshot, now)
             fills.extend(recon.new_fills)
+            new_fill_ids = {f.order_id for f in recon.new_fills}
+            orders.extend(o for o in snapshot.orders if o.order_id in new_fill_ids)
             unmatched.extend(recon.unmatched_orders)
             order_breaks = [b for b in recon.breaks if b.type is BreakType.ORDER_ORPHAN]
             breaks.extend((day, b) for b in order_breaks)
@@ -357,7 +367,9 @@ class Engine:
                 )
                 if self._final(snapshot, recon):
                     self.state.mark_settled(day)
-        return CatchUp(tuple(days), tuple(fills), tuple(sorted(set(unmatched))), tuple(breaks))
+        return CatchUp(
+            tuple(days), tuple(fills), tuple(sorted(set(unmatched))), tuple(breaks), tuple(orders)
+        )
 
     def _check_only(
         self, snapshot: BrokerSnapshot, now: datetime, catch_up: CatchUp
@@ -365,7 +377,7 @@ class Engine:
         """The guard's verdict on ``snapshot`` without recording anything."""
 
         ledger: LedgerState = self.state.ledger(self.claims).with_fills(catch_up.fills)
-        result = self.guard.check(ledger, snapshot, now)
+        result = self.guard.check(ledger, snapshot, now, extra_orders=catch_up.orders)
         if catch_up.unmatched:
             return GuardResult(Verdict.KILL, result.reconciliation)
         if catch_up.breaks and result.verdict is Verdict.CLEAN:
@@ -382,7 +394,9 @@ class Engine:
             return Verdict.SUSPEND
         try:
             ledger = self.state.ledger(self.claims).with_fills(catch_up.fills)
-            result: GuardResult = self.guard.check(ledger, snapshot, now)
+            result: GuardResult = self.guard.check(
+                ledger, snapshot, now, extra_orders=catch_up.orders
+            )
         except Exception as exc:  # bad inputs fail closed
             reason = f"{label}: reconciliation failed: {type(exc).__name__}: {exc}"
             self.state.event(label, {"verdict": "suspend", "detail": reason})
@@ -566,11 +580,9 @@ class Engine:
 
         visible = {o.client_tag for o in snapshot.orders if o.client_tag}
         unknown = (SubmitStatus.UNCERTAIN, SubmitStatus.CLAIMED)
-        return [
-            c.intent_id
-            for c in self.claims.claims(session)
-            if c.intent_id not in visible and self.claims.latest_status(c.intent_id) in unknown
-        ]
+        missing = [c.intent_id for c in self.claims.claims(session) if c.intent_id not in visible]
+        statuses = bulk_latest_statuses(self.claims, missing)
+        return [iid for iid in missing if statuses.get(iid) in unknown]
 
     def run_session(self, *, dry_run: bool = False) -> SessionReport:
         """One trading session. ``dry_run`` plans and prices but writes nothing.

@@ -12,8 +12,9 @@ other backend (Postgres, Redis, ...) must pass
 
 from __future__ import annotations
 
+import json
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -332,6 +333,59 @@ class SQLiteClaimStore:
             ).fetchone()
         return SubmitStatus.CLAIMED if row is None else SubmitStatus(str(row[0]))
 
+    def latest_statuses(self, intent_ids: Iterable[str] | None = None) -> dict[str, SubmitStatus]:
+        """Latest status for many claimed intents using a single connection.
+
+        When ``intent_ids`` is None, returns every claimed intent's latest status.
+        Unclaimed intent ids are omitted from the returned mapping.
+        """
+
+        out: dict[str, SubmitStatus] = {}
+        if intent_ids is None:
+            with self._connect() as db:
+                rows = db.execute(
+                    "SELECT c.intent_id,"
+                    " (SELECT r.status FROM results r"
+                    "  WHERE r.intent_id = c.intent_id"
+                    "  ORDER BY r.seq DESC LIMIT 1)"
+                    " FROM claims c"
+                ).fetchall()
+            for iid, status in rows:
+                out[str(iid)] = (
+                    SubmitStatus.CLAIMED if status is None else SubmitStatus(str(status))
+                )
+            return out
+        unique = list(dict.fromkeys(intent_ids))
+        if not unique:
+            return out
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT c.intent_id,"
+                " (SELECT r.status FROM results r"
+                "  WHERE r.intent_id = c.intent_id"
+                "  ORDER BY r.seq DESC LIMIT 1)"
+                " FROM claims c"
+                " WHERE c.intent_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(unique),),
+            ).fetchall()
+        for iid, status in rows:
+            out[str(iid)] = SubmitStatus.CLAIMED if status is None else SubmitStatus(str(status))
+        return out
+
+
+def bulk_latest_statuses(
+    claims: ClaimStore, intent_ids: Sequence[str]
+) -> dict[str, SubmitStatus | None]:
+    """Latest status per intent id, using ``claims.latest_statuses`` when available."""
+
+    if not intent_ids:
+        return {}
+    bulk = getattr(claims, "latest_statuses", None)
+    if callable(bulk):
+        found: Mapping[str, SubmitStatus] = bulk(intent_ids)
+        return {iid: found.get(iid) for iid in intent_ids}
+    return {iid: claims.latest_status(iid) for iid in intent_ids}
+
 
 __all__ = [
     "ClaimError",
@@ -340,4 +394,5 @@ __all__ = [
     "ClaimStore",
     "ResultRecord",
     "SQLiteClaimStore",
+    "bulk_latest_statuses",
 ]

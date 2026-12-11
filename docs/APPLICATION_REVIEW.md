@@ -4,27 +4,26 @@
 
 Reviewed `main` at `b62e3c1` on 2026-12-11. Relative paths and line numbers refer to that revision. Runtime code is identical to the `v0.1.0` tag; the intervening changes are to the README. This is a review, not a patch to the application.
 
-> **Status in v0.1.1:** R1 to R8 are fixed, each with a regression test in
-> `tests/invariants/test_p1_regressions.py` or `test_p2_regressions.py`. R9 and R10 are
-> still open. The findings below describe `b62e3c1` (v0.1.0 runtime) and are kept as
-> written; see the 0.1.1 entry in [CHANGELOG.md](../CHANGELOG.md).
+> **Status:** R1 to R8 are fixed in v0.1.1 and R9 and R10 in v0.1.2, each with a
+> regression test in `tests/invariants/`. The findings below describe `b62e3c1` (v0.1.0
+> runtime) and are kept as written; see [CHANGELOG.md](../CHANGELOG.md).
 
 ## Ranked findings
 
 P0 = stop all use now for demonstrated critical/uncontained impact; P1 = fix before unattended use of the affected path; P2 = material reliability, recovery or usability defect with bounded impact; P3 = maintenance improvement. **No P0 established.** The shipped adapters are paper-only; no live account, actual loss or production incident is asserted. P1 does not mean speculative: the outcomes below were reproduced locally.
 
-| Rank | Severity | What happened | Affected surface | v0.1.1 |
+| Rank | Severity | What happened | Affected surface | Status |
 |---|---|---|---|---|
-| R1 | P1 | A failed exit financed an entry in the risk calculation, but not at the broker. A 5% cap became 7.96%. | Every broker; dependent multi-order batches | Fixed |
-| R2 | P1 | A reconcile restored an older simulator image over three committed paper orders. | Default CLI simulator, overlapping commands | Fixed |
-| R3 | P1 | Catch-up detected an inconsistent historical order; the current run still traded and reported clean. | All adapters; missed EOD / late historical corrections | Fixed |
-| R4 | P1 | Orders went out at 08:00 ET and after a review finished at 16:01 ET. | CLI and SDK session admission | Fixed |
-| R5 | P1 | Alpaca silently discarded valid fractional-second UTC quotes. | Alpaca quote-based valuation and execution | Fixed |
-| R6 | P1 | Read-only `status` silently created an empty claims database in a partial state folder. | Operators inspecting/restoring state; subsequent engine commands | Fixed |
-| R7 | P1 | Zero successful claim writes produced `traded`, zero sends, exit 0. Stale target quotes also produced exit 0. | Schedulers, monitoring, Python consumers | Fixed |
-| R8 | P2 | `check` or `preflight` signalled success on setups `run` immediately rejected. | Onboarding and readiness probes | Fixed |
-| R9 | P2 | Catch-up recovered a fill, lost its eligible fee evidence, and suspended the next day. | Accounts with late fills and per-order fees | **Open** |
-| R10 | P2 | A one-order audit chunk still received the rest of the account's positions and prices. | Custom auditor callbacks; not the built-in model request | **Open** |
+| R1 | P1 | A failed exit financed an entry in the risk calculation, but not at the broker. A 5% cap became 7.96%. | Every broker; dependent multi-order batches | Fixed in 0.1.1 |
+| R2 | P1 | A reconcile restored an older simulator image over three committed paper orders. | Default CLI simulator, overlapping commands | Fixed in 0.1.1 |
+| R3 | P1 | Catch-up detected an inconsistent historical order; the current run still traded and reported clean. | All adapters; missed EOD / late historical corrections | Fixed in 0.1.1 |
+| R4 | P1 | Orders went out at 08:00 ET and after a review finished at 16:01 ET. | CLI and SDK session admission | Fixed in 0.1.1 |
+| R5 | P1 | Alpaca silently discarded valid fractional-second UTC quotes. | Alpaca quote-based valuation and execution | Fixed in 0.1.1 |
+| R6 | P1 | Read-only `status` silently created an empty claims database in a partial state folder. | Operators inspecting/restoring state; subsequent engine commands | Fixed in 0.1.1 |
+| R7 | P1 | Zero successful claim writes produced `traded`, zero sends, exit 0. Stale target quotes also produced exit 0. | Schedulers, monitoring, Python consumers | Fixed in 0.1.1 |
+| R8 | P2 | `check` or `preflight` signalled success on setups `run` immediately rejected. | Onboarding and readiness probes | Fixed in 0.1.1 |
+| R9 | P2 | Catch-up recovered a fill, lost its eligible fee evidence, and suspended the next day. | Accounts with late fills and per-order fees | Fixed in 0.1.2 |
+| R10 | P2 | A one-order audit chunk still received the rest of the account's positions and prices. | Custom auditor callbacks; not the built-in model request | Fixed in 0.1.2 |
 
 **Repeat the evidence:** from this **source checkout**, run `python -m docs.review_replay` with Python 3.11+. The [replay](review_replay.py) uses the existing test fixtures, real engine/SQLite code, private temporary directories, fixed clocks and fake brokers. It takes no credentials or configuration. It prints observations, not assertions that a defect should exist. R2 controls the interleaving, R3 supplies a discrepant historical read, and R7 injects a claim-store write error. They are deterministic fault cases, not estimates of production frequency.
 
@@ -94,7 +93,7 @@ P0 = stop all use now for demonstrated critical/uncontained impact; P1 = fix bef
 
 ### R9. Late fill recovery forgets the charge attached to the fill
 
-**Status: open in v0.1.1.**
+**Status: fixed in v0.1.2** (`test_v012_1_*`).
 
 - **Replay `late_fee`:** hold Monday's order, fill it at 15:00 with a $0.99 fee and omit Monday EOD. Run EOD on Tuesday. One fill is recovered; no fee is recorded; Monday is marked settled and the engine suspends. The existing late-fill test uses a zero-fee fixture.
 - **Fault:** [`engine.py:334-350`](../foundry_exec/core/engine.py#L334) saves historical fills without retaining the eligible order rows for the fee calculation. [`recon.py:470-496`](../foundry_exec/core/recon.py#L470) searches today's snapshot for fee candidates; Monday's terminal order isn't there. With no shorts, $0.99 also correctly exceeds the separate financing floor. The halt is conservative but avoidable.
@@ -102,7 +101,7 @@ P0 = stop all use now for demonstrated critical/uncontained impact; P1 = fix bef
 
 ### R10. The auditor chunk limit applies to orders, not the whole context
 
-**Status: open in v0.1.1.**
+**Status: fixed in v0.1.2** (`test_v012_2_*`).
 
 - **Replay `audit_scope`:** with `max_review_items=1`, three custom auditor calls each saw one order, two positions and three prices. [README:378-386](../README.md#L378) says each chunk gets only its own positions and prices.
 - **Fault:** [`review.py:333-345`](../foundry_exec/core/review.py#L333) passes the entire dictionaries into every `AuditContext`; its constructor copies them. The judge filters by scope. The built-in [`audit_payload`, `review.py:392-410`](../foundry_exec/core/review.py#L392) serializes only orders, so this is **not evidence** of out-of-scope positions being transmitted by the shipped OpenAI reviewer.

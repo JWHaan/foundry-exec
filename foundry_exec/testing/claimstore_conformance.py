@@ -105,18 +105,26 @@ def _claim(
     )
 
 
+def _require(condition: object, message: str = "conformance check failed") -> None:
+    """Explicit assertion that is never stripped by ``python -O``."""
+
+    if not condition:
+        raise AssertionError(message)
+
+
 def _same_claim(stored: ClaimRecord | None, expected: ClaimRecord, what: str) -> None:
-    assert stored is not None, f"{what}: claim {expected.intent_id} is missing"
-    assert stored.intent_id == expected.intent_id, f"{what}: intent id changed"
-    assert stored.session == expected.session, f"{what}: session changed"
-    assert stored.account_id == expected.account_id, f"{what}: account changed"
-    assert stored.symbol == expected.symbol, f"{what}: symbol changed"
-    assert stored.side is expected.side, f"{what}: side changed"
-    assert stored.quantity == expected.quantity, f"{what}: quantity changed"
-    assert isinstance(stored.limit_price, Decimal), f"{what}: limit price is not a Decimal"
-    assert stored.limit_price == expected.limit_price, f"{what}: limit price changed"
-    assert stored.claimed_at == expected.claimed_at, f"{what}: claimed_at changed"
-    assert stored.claimed_at.tzinfo is not None, f"{what}: claimed_at lost its time zone"
+    if stored is None:
+        raise AssertionError(f"{what}: claim {expected.intent_id} is missing")
+    _require(stored.intent_id == expected.intent_id, f"{what}: intent id changed")
+    _require(stored.session == expected.session, f"{what}: session changed")
+    _require(stored.account_id == expected.account_id, f"{what}: account changed")
+    _require(stored.symbol == expected.symbol, f"{what}: symbol changed")
+    _require(stored.side is expected.side, f"{what}: side changed")
+    _require(stored.quantity == expected.quantity, f"{what}: quantity changed")
+    _require(isinstance(stored.limit_price, Decimal), f"{what}: limit price is not a Decimal")
+    _require(stored.limit_price == expected.limit_price, f"{what}: limit price changed")
+    _require(stored.claimed_at == expected.claimed_at, f"{what}: claimed_at changed")
+    _require(stored.claimed_at.tzinfo is not None, f"{what}: claimed_at lost its time zone")
 
 
 # --------------------------------------------------------------------- concurrency
@@ -145,12 +153,15 @@ def _race_threads(
         thread.start()
     for thread in threads:
         thread.join(CONCURRENCY_TIMEOUT)
-    assert not any(t.is_alive() for t in threads), "a claimer thread never finished"
+    _require(not any(t.is_alive() for t in threads), "a claimer thread never finished")
     errors = [r for r in results if isinstance(r, BaseException)]
-    assert not errors, f"claim_if_absent raised under concurrency: {errors[0]!r}"
+    _require(
+        not errors, f"claim_if_absent raised under concurrency: {errors[0]!r}" if errors else ""
+    )
     won: list[bool] = []
     for value in results:
-        assert isinstance(value, bool), f"claim_if_absent returned {value!r}, not a bool"
+        if not isinstance(value, bool):
+            raise AssertionError(f"claim_if_absent returned {value!r}, not a bool")
         won.append(value)
     return won
 
@@ -214,7 +225,8 @@ def _race_processes(
     won: list[bool] = []
     for index in range(len(claims)):
         value = got[index]
-        assert isinstance(value, bool), f"claimer process {index} failed: {value}"
+        if not isinstance(value, bool):
+            raise AssertionError(f"claimer process {index} failed: {value}")
         won.append(value)
     return won
 
@@ -230,10 +242,10 @@ def _racers(intent_id: str) -> list[ClaimRecord]:
 
 
 def _assert_one_winner(store: ClaimStore, racers: Sequence[ClaimRecord], won: list[bool]) -> None:
-    assert won.count(True) == 1, f"{won.count(True)} of {len(won)} concurrent claimers won"
+    _require(won.count(True) == 1, f"{won.count(True)} of {len(won)} concurrent claimers won")
     winner = racers[won.index(True)]
     _same_claim(store.get(winner.intent_id), winner, "after the race")
-    assert len(store.claims(SESSION)) == 1, "the race left more than one claim"
+    _require(len(store.claims(SESSION)) == 1, "the race left more than one claim")
 
 
 # --------------------------------------------------------------------------- checks
@@ -244,17 +256,23 @@ def check_claim_if_absent_is_atomic(factory: ClaimStoreFactory, location: Path) 
 
     store = factory(location)
     first = _claim("intent-a")
-    assert store.get("intent-a") is None, "get() found a claim that was never written"
-    assert store.latest_status("intent-a") is None, "latest_status of an unclaimed intent"
-    assert store.claim_if_absent(first) is True, "the first claim must win"
-    assert store.latest_status("intent-a") is SubmitStatus.CLAIMED
+    _require(store.get("intent-a") is None, "get() found a claim that was never written")
+    _require(store.latest_status("intent-a") is None, "latest_status of an unclaimed intent")
+    _require(store.claim_if_absent(first) is True, "the first claim must win")
+    _require(
+        store.latest_status("intent-a") is SubmitStatus.CLAIMED,
+        "fresh claim must report CLAIMED",
+    )
     # The same id again, even with different economics, loses and does not overwrite.
     rival = _claim("intent-a", quantity=99, price="1.00", claimed_at=T0 + timedelta(hours=1))
-    assert store.claim_if_absent(rival) is False, "a second claim of one intent won"
-    assert store.claim_if_absent(first) is False, "re-claiming the same record won"
+    _require(store.claim_if_absent(rival) is False, "a second claim of one intent won")
+    _require(store.claim_if_absent(first) is False, "re-claiming the same record won")
     _same_claim(store.get("intent-a"), first, "after a losing claim")
-    assert store.claim_if_absent(_claim("intent-b")) is True, "a different intent must win"
-    assert [c.intent_id for c in store.claims()] == ["intent-a", "intent-b"]
+    _require(store.claim_if_absent(_claim("intent-b")) is True, "a different intent must win")
+    _require(
+        [c.intent_id for c in store.claims()] == ["intent-a", "intent-b"],
+        "claims() did not return both claims in order",
+    )
 
 
 def check_eight_concurrent_threads_exactly_one_wins(
@@ -284,8 +302,8 @@ def check_results_are_append_only(factory: ClaimStoreFactory, location: Path) ->
 
     store = factory(location)
     claim = _claim("intent-r")
-    assert store.claim_if_absent(claim)
-    assert store.results("intent-r") == [], "a fresh claim already has results"
+    _require(store.claim_if_absent(claim), "initial claim failed")
+    _require(store.results("intent-r") == [], "a fresh claim already has results")
     answers = [
         SubmitResult(SubmitStatus.UNCERTAIN, None, "timeout"),
         SubmitResult(SubmitStatus.SUBMITTED, "B-1", "found by reconciliation"),
@@ -293,19 +311,23 @@ def check_results_are_append_only(factory: ClaimStoreFactory, location: Path) ->
     ]
     for offset, answer in enumerate(answers):
         store.append_result("intent-r", answer, T0 + timedelta(seconds=offset + 1))
-        assert store.latest_status("intent-r") is answer.status, "latest_status is not the last"
+        _require(store.latest_status("intent-r") is answer.status, "latest_status is not the last")
     rows = store.results("intent-r")
-    assert [(r.status, r.broker_order_id, r.message) for r in rows] == [
-        (a.status, a.broker_order_id, a.message) for a in answers
-    ], "results were lost, merged or reordered"
-    assert all(r.intent_id == "intent-r" for r in rows)
+    _require(
+        [(r.status, r.broker_order_id, r.message) for r in rows]
+        == [(a.status, a.broker_order_id, a.message) for a in answers],
+        "results were lost, merged or reordered",
+    )
+    _require(all(r.intent_id == "intent-r" for r in rows), "result intent_id mismatch")
     seqs = [r.seq for r in rows]
-    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs), "result order is not stable"
-    assert [r.recorded_at for r in rows] == [
-        T0 + timedelta(seconds=i + 1) for i in range(len(answers))
-    ], "recorded_at was not kept"
+    _require(seqs == sorted(seqs) and len(set(seqs)) == len(seqs), "result order is not stable")
+    _require(
+        [r.recorded_at for r in rows]
+        == [T0 + timedelta(seconds=i + 1) for i in range(len(answers))],
+        "recorded_at was not kept",
+    )
     _same_claim(store.get("intent-r"), claim, "after appending results")
-    assert store.claim_if_absent(claim) is False, "a claim with results was claimable again"
+    _require(store.claim_if_absent(claim) is False, "a claim with results was claimable again")
     # A result needs a claim: appending to an intent that was never claimed is refused.
     try:
         store.append_result("intent-never", SubmitResult(SubmitStatus.SUBMITTED, "B-9"), T0)
@@ -313,21 +335,21 @@ def check_results_are_append_only(factory: ClaimStoreFactory, location: Path) ->
         pass
     else:
         raise AssertionError("append_result accepted a result for an unclaimed intent")
-    assert store.get("intent-never") is None, "a refused result created a claim"
-    assert store.results("intent-never") == []
+    _require(store.get("intent-never") is None, "a refused result created a claim")
+    _require(store.results("intent-never") == [], "a refused result left result rows")
 
 
 def check_no_release_api(factory: ClaimStoreFactory, location: Path) -> None:
     """Neither the protocol nor the store offers any way to release, delete or update."""
 
     store = factory(location)
-    assert isinstance(store, ClaimStore), "the store does not implement ClaimStore"
+    _require(isinstance(store, ClaimStore), "the store does not implement ClaimStore")
     for owner, names in (
         ("ClaimStore protocol", [n for n in dir(ClaimStore) if not n.startswith("_")]),
         (type(store).__name__, [n for n in dir(store) if not n.startswith("_")]),
     ):
         offending = sorted(n for n in names if any(v in n.lower() for v in FORBIDDEN_VERBS))
-        assert not offending, f"{owner} exposes {offending}: claims must never be released"
+        _require(not offending, f"{owner} exposes {offending}: claims must never be released")
 
 
 def check_claims_are_scoped_by_session(factory: ClaimStoreFactory, location: Path) -> None:
@@ -338,27 +360,44 @@ def check_claims_are_scoped_by_session(factory: ClaimStoreFactory, location: Pat
     late = _claim("intent-s2", claimed_at=T0 + timedelta(minutes=1))
     other = _claim("intent-o1", session=OTHER_SESSION, claimed_at=T0 + timedelta(days=1))
     for claim in (other, late, early):
-        assert store.claim_if_absent(claim)
-    assert [c.intent_id for c in store.claims(SESSION)] == ["intent-s1", "intent-s2"], (
-        "claims(session) must return that session's claims, oldest first"
+        _require(store.claim_if_absent(claim), f"claim {claim.intent_id} failed")
+    _require(
+        [c.intent_id for c in store.claims(SESSION)] == ["intent-s1", "intent-s2"],
+        "claims(session) must return that session's claims, oldest first",
     )
-    assert [c.intent_id for c in store.claims(OTHER_SESSION)] == ["intent-o1"]
-    assert store.claims(date(2026, 12, 9)) == []
-    assert [c.intent_id for c in store.claims()] == ["intent-s1", "intent-s2", "intent-o1"]
-    assert all(c.session == SESSION for c in store.claims(SESSION))
+    _require(
+        [c.intent_id for c in store.claims(OTHER_SESSION)] == ["intent-o1"],
+        "claims(OTHER_SESSION) mismatch",
+    )
+    _require(store.claims(date(2026, 12, 9)) == [], "empty session returned claims")
+    _require(
+        [c.intent_id for c in store.claims()] == ["intent-s1", "intent-s2", "intent-o1"],
+        "claims() order mismatch",
+    )
+    _require(
+        all(c.session == SESSION for c in store.claims(SESSION)),
+        "claims(session) returned another session's claim",
+    )
     _same_claim(store.get("intent-o1"), other, "another session's claim")
     # The cap counts the claim's own session only.
-    assert store.claim_if_absent(_claim("intent-s3"), session_cap=2) is False, (
-        "session_cap=2 admitted a third claim for the session"
+    _require(
+        store.claim_if_absent(_claim("intent-s3"), session_cap=2) is False,
+        "session_cap=2 admitted a third claim for the session",
     )
     third = _claim("intent-o2", session=OTHER_SESSION, claimed_at=T0 + timedelta(days=1, hours=1))
-    assert store.claim_if_absent(third, session_cap=2) is True, (
-        "another session's claims counted against this session's cap"
+    _require(
+        store.claim_if_absent(third, session_cap=2) is True,
+        "another session's claims counted against this session's cap",
     )
-    assert store.claim_if_absent(_claim("intent-z", session=date(2026, 12, 9)), session_cap=0) is (
-        False
-    ), "session_cap=0 admitted a claim"
-    assert store.get("intent-s3") is None and store.get("intent-z") is None
+    _require(
+        store.claim_if_absent(_claim("intent-z", session=date(2026, 12, 9)), session_cap=0)
+        is False,
+        "session_cap=0 admitted a claim",
+    )
+    _require(
+        store.get("intent-s3") is None and store.get("intent-z") is None,
+        "refused claims were persisted",
+    )
 
 
 def check_durable_across_reopen(factory: ClaimStoreFactory, location: Path) -> None:
@@ -366,7 +405,7 @@ def check_durable_across_reopen(factory: ClaimStoreFactory, location: Path) -> N
 
     store = factory(location)
     claim = _claim("intent-d", quantity=37, price="123.4567", side=Side.SELL, symbol="BF.B")
-    assert store.claim_if_absent(claim)
+    _require(store.claim_if_absent(claim), "initial claim failed")
     store.append_result("intent-d", SubmitResult(SubmitStatus.UNCERTAIN, None, "lost reply"), T0)
     close = getattr(store, "close", None)
     if callable(close):
@@ -376,14 +415,23 @@ def check_durable_across_reopen(factory: ClaimStoreFactory, location: Path) -> N
 
     reopened = factory(location)
     _same_claim(reopened.get("intent-d"), claim, "after reopening")
-    assert reopened.latest_status("intent-d") is SubmitStatus.UNCERTAIN
-    assert [r.message for r in reopened.results("intent-d")] == ["lost reply"]
-    assert reopened.claim_if_absent(claim) is False, "a reopened store forgot a claim"
-    assert [c.intent_id for c in reopened.claims(SESSION)] == ["intent-d"]
+    _require(
+        reopened.latest_status("intent-d") is SubmitStatus.UNCERTAIN,
+        "reopened latest_status was not UNCERTAIN",
+    )
+    _require(
+        [r.message for r in reopened.results("intent-d")] == ["lost reply"],
+        "reopened results were not preserved",
+    )
+    _require(reopened.claim_if_absent(claim) is False, "a reopened store forgot a claim")
+    _require(
+        [c.intent_id for c in reopened.claims(SESSION)] == ["intent-d"],
+        "reopened session claims mismatch",
+    )
 
     with tempfile.TemporaryDirectory(prefix="claimstore-other-") as other:
         independent = factory(Path(other) / "store")
-        assert independent.get("intent-d") is None, "two locations share one store"
+        _require(independent.get("intent-d") is None, "two locations share one store")
 
 
 def _cap_racers(session: date) -> list[ClaimRecord]:
@@ -399,11 +447,13 @@ def check_session_cap_under_concurrent_threads(factory: ClaimStoreFactory, locat
     store = factory(location)
     racers = _cap_racers(SESSION)
     won = _race_threads(store, racers, 3)
-    assert won.count(True) == 3, f"session_cap=3 admitted {won.count(True)} claims"
-    assert len(store.claims(SESSION)) == 3, "the session holds more claims than its cap"
-    assert {c.intent_id for c in store.claims(SESSION)} == {
-        c.intent_id for c, w in zip(racers, won, strict=True) if w
-    }, "stored claims differ from the winners"
+    _require(won.count(True) == 3, f"session_cap=3 admitted {won.count(True)} claims")
+    _require(len(store.claims(SESSION)) == 3, "the session holds more claims than its cap")
+    _require(
+        {c.intent_id for c in store.claims(SESSION)}
+        == {c.intent_id for c, w in zip(racers, won, strict=True) if w},
+        "stored claims differ from the winners",
+    )
 
 
 def check_session_cap_under_concurrent_processes(
@@ -414,8 +464,8 @@ def check_session_cap_under_concurrent_processes(
     factory(location)
     racers = _cap_racers(SESSION)
     won = _race_processes(factory, location, racers, 3)
-    assert won.count(True) == 3, f"session_cap=3 admitted {won.count(True)} claims"
-    assert len(factory(location).claims(SESSION)) == 3
+    _require(won.count(True) == 3, f"session_cap=3 admitted {won.count(True)} claims")
+    _require(len(factory(location).claims(SESSION)) == 3, "session claim count mismatch")
 
 
 # ---------------------------------------------------------------------------- runner

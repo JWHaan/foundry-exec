@@ -130,11 +130,12 @@ class AuditContext:
     now: datetime
     book_value: float
     orders: tuple[Intent, ...]
-    positions: Mapping[str, int]
-    prices: Mapping[str, float]
+    positions: Mapping[str, int]  # only this chunk's symbols
+    prices: Mapping[str, float]  # only this chunk's symbols
     scope: tuple[str, ...]  # every intent id this call must answer for
     chunk: int = 1
     chunks: int = 1
+    held_outside_scope: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "orders", tuple(self.orders))
@@ -330,18 +331,21 @@ def run_audit(
     chunks = chunked(ordered, max_items)
     verdicts: dict[str, OrderVerdict] = {}
     fallbacks: list[str] = []
+    held = {s for s, q in positions.items() if q}
     for index, chunk in enumerate(chunks, start=1):
         scope = tuple(i.intent_id for i in chunk)
+        in_scope = {i.symbol for i in chunk}
         ctx = AuditContext(
             session=session,
             now=now,
             book_value=book_value,
             orders=chunk,
-            positions=positions,
-            prices=prices,
+            positions={s: positions[s] for s in in_scope if s in positions},
+            prices={s: prices[s] for s in in_scope if s in prices},
             scope=scope,
             chunk=index,
             chunks=len(chunks),
+            held_outside_scope=len(held - in_scope),
         )
         try:
             decision = call_with_timeout(auditor, ctx, timeout)

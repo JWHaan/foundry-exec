@@ -468,7 +468,11 @@ def _covered(ledger: LedgerState) -> dict[str, tuple[Decimal, Decimal]]:
 
 
 def infer_fee(
-    ledger: LedgerState, snapshot: BrokerSnapshot, recon: Reconciliation
+    ledger: LedgerState,
+    snapshot: BrokerSnapshot,
+    recon: Reconciliation,
+    *,
+    extra_orders: Sequence[BrokerOrder] = (),
 ) -> CashAdjustment | None:
     """A fee explaining a cash *shortfall* from newly filled orders, or None."""
 
@@ -481,7 +485,11 @@ def infer_fee(
     claimed = {claim.intent_id for claim in ledger.claims}
     covers: list[tuple[str, str, str]] = []
     cap = ZERO
-    for order in snapshot.orders:
+    seen_ids: set[str] = set()
+    for order in (*snapshot.orders, *extra_orders):
+        if order.order_id in seen_ids:
+            continue
+        seen_ids.add(order.order_id)
         if order.client_tag not in claimed or order.filled_qty <= 0:
             continue
         if order.avg_fill_price is None or order.avg_fill_price <= 0:
@@ -598,7 +606,14 @@ class ReconGuard:
             ledger, snapshot, now, calendar=self.calendar, claim_grace=self.claim_grace
         )
 
-    def check(self, ledger: LedgerState, snapshot: BrokerSnapshot, now: datetime) -> GuardResult:
+    def check(
+        self,
+        ledger: LedgerState,
+        snapshot: BrokerSnapshot,
+        now: datetime,
+        *,
+        extra_orders: Sequence[BrokerOrder] = (),
+    ) -> GuardResult:
         """Reconcile; explain a lone cash break if allowed; on CLEAN, add the rounding
         checkpoint for the fills this check saw. Record ``adjustments`` in order."""
 
@@ -608,7 +623,7 @@ class ReconGuard:
         if recon.unmatched_orders or not _only_cash_break(recon):
             return GuardResult(recon.verdict, recon)
         candidates = (
-            infer_fee(ledger, snapshot, recon),
+            infer_fee(ledger, snapshot, recon, extra_orders=extra_orders),
             infer_financing(ledger, snapshot, recon, now, tz=self.calendar.tz),
         )
         for adjustment in candidates:

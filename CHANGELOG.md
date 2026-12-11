@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-11
+
+Closes the last two findings in [`docs/APPLICATION_REVIEW.md`](docs/APPLICATION_REVIEW.md)
+(R9, R10). Paper trading only.
+
+### Fixed
+
+- R9: filled orders caught up from earlier sessions are passed to `infer_fee`, so a fee
+  on a late-recovered fill is inferred within its cap instead of leaving a cash break
+  that suspended the engine at the next reconcile.
+- R10: `AuditContext.positions` and `AuditContext.prices` hold only the symbols in the
+  current chunk (`{i.symbol for i in chunk}`), so a custom auditor no longer receives the
+  rest of the account. The new `held_outside_scope` field gives the count of held
+  symbols left out.
+- Gate: `max_turnover` accumulates across the session. Earlier claims in the same
+  session count toward it unless the broker rejected them; before, each run started
+  from zero.
+
+### Changed
+
+- A second run in the same session now has less turnover headroom than before, because
+  the first run's orders count toward `max_turnover`.
+
+### Performance
+
+- `SQLiteClaimStore.latest_statuses` reads the latest status of many intents in one
+  query and one connection. The ledger, the gate's session counts and the unsent-claim
+  check use it instead of one query per intent. Other claim stores fall back to
+  `latest_status`. The query uses SQLite's built-in JSON functions (`json_each`).
+
+### Testing
+
+- `broker_conformance` and `claimstore_conformance` use explicit checks instead of bare
+  `assert`, so they still fail under `python -O`.
+
 ## [0.1.1] - 2026-12-11
 
 Fixes eight of the ten findings in [`docs/APPLICATION_REVIEW.md`](docs/APPLICATION_REVIEW.md)

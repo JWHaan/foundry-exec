@@ -31,7 +31,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from foundry_exec.core.claims import ClaimStore
+from foundry_exec.core.claims import ClaimStore, bulk_latest_statuses
 from foundry_exec.core.recon import CashAdjustment, Fill, LedgerConflictError, LedgerState
 from foundry_exec.core.types import (
     BrokerSnapshot,
@@ -356,10 +356,11 @@ class EngineState:
                 "SELECT key, kind, amount, observed_at, detail FROM adjustments ORDER BY rowid"
             ).fetchall()
         records = tuple(claims.claims())
+        statuses = bulk_latest_statuses(claims, [c.intent_id for c in records])
         rejected = frozenset(
             c.intent_id
             for c in records
-            if claims.latest_status(c.intent_id) is SubmitStatus.REJECTED_BY_BROKER
+            if statuses.get(c.intent_id) is SubmitStatus.REJECTED_BY_BROKER
         )
         return LedgerState(
             account_id=str(base[0]),
