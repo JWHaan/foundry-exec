@@ -31,7 +31,8 @@ from datetime import date, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from types import MappingProxyType
 
-from foundry_exec.core.claims import ClaimRecord, ClaimStore
+from foundry_exec.core.calendar import SessionCalendar
+from foundry_exec.core.claims import ClaimRecord, ClaimStorageError, ClaimStore
 from foundry_exec.core.review import GROSS_SCALES, AuditAction, JudgeDecision, OrderVerdict
 from foundry_exec.core.types import (
     CENT,
@@ -154,12 +155,14 @@ class OrderGate:
         *,
         strategy: str = "default",
         clock: Clock = system_clock,
+        calendar: SessionCalendar | None = None,
     ) -> None:
         self.limits = limits
         self.claims = claims
         self.account_id = account_id
         self.strategy = strategy
         self.clock = clock
+        self.calendar = calendar
 
     # -- 1. plan -------------------------------------------------------------------
 
@@ -189,7 +192,7 @@ class OrderGate:
             or judgment.gross_scale not in GROSS_SCALES
         ):
             return Plan((), MappingProxyType({s: "paused" for s in sorted(targets)}))
-        scale = Decimal(str(float(judgment.gross_scale)))
+        scale = to_decimal(judgment.gross_scale, "gross_scale")
         vetoes = frozenset(judgment.vetoes) & frozenset(targets)  # can't add names
         minimum = _d(self.limits.min_order_notional)
         book = _d(book_value)
@@ -204,7 +207,7 @@ class OrderGate:
                     rejected[symbol] = "vetoed"
                     continue
                 current = int(positions.get(symbol, 0))
-                weight = Decimal(str(float(targets.get(symbol, 0.0)))) * scale
+                weight = to_decimal(targets.get(symbol, ZERO), "weight") * scale
                 price = prices.get(symbol)
                 if price is None or _d(price) <= 0:
                     if weight != 0 or current != 0:
@@ -275,11 +278,14 @@ class OrderGate:
         positions: Mapping[str, int],
         prices: Mapping[str, Decimal],
         book_value: Decimal,
+        cash: Decimal | None = None,
     ) -> Decision:
         """Hard limits at reference prices, applied in a fixed order (exits first).
 
-        An order is accepted only if the projected book after it stays within every
-        limit, or the order strictly reduces an existing position.
+        Uses pessimistic provisional risk accounting: unconfirmed risk-reducing orders
+        never free gross exposure, net capacity or buying power for risk-increasing
+        orders in the same batch. An order is accepted only if the worst-case book
+        stays within every limit, or the order strictly reduces an existing position.
         """
 
         items = list(intents)
@@ -292,15 +298,29 @@ class OrderGate:
         min_notional, max_notional = _d(limits.min_order_notional), _d(limits.max_order_notional)
         min_price = _d(limits.min_price)
         marks = {s: _d(p) for s, p in prices.items()}
-        held = {s: int(q) for s, q in positions.items()}
+        projected = {s: int(q) for s, q in positions.items()}
+        pessimistic = dict(projected)
+        confirmed_cash = _d(cash) if cash is not None else None
+        reserved_cash = ZERO
         session_counts: dict[date, int] = {}
         turnover = ZERO
         allowed: list[Intent] = []
         rejected: dict[str, str] = {}
 
-        def exposure(book_after: Mapping[str, int]) -> tuple[Decimal, Decimal]:
-            values = [q * marks.get(s, ZERO) for s, q in book_after.items()]
-            return sum((abs(v) for v in values), ZERO) / book, sum(values, ZERO) / book
+        def worst_exposure(
+            proj: Mapping[str, int], pess: Mapping[str, int]
+        ) -> tuple[Decimal, Decimal]:
+            symbols = set(proj) | set(pess)
+            gross_val = sum(
+                (
+                    max(abs(proj.get(s, 0)), abs(pess.get(s, 0))) * marks.get(s, ZERO)
+                    for s in symbols
+                ),
+                ZERO,
+            )
+            proj_net = sum((proj.get(s, 0) * marks.get(s, ZERO) for s in symbols), ZERO)
+            pess_net = sum((pess.get(s, 0) * marks.get(s, ZERO) for s in symbols), ZERO)
+            return gross_val / book, max(abs(proj_net), abs(pess_net)) / book
 
         ordered = sorted(items, key=lambda i: (not i.reduce_only, i.symbol, i.intent_id))
         for intent in ordered:
@@ -308,14 +328,34 @@ class OrderGate:
                 if intent.session not in session_counts:
                     session_counts[intent.session] = len(self.claims.claims(intent.session))
                 reason = None
-                after = dict(held)
-                after[intent.symbol] = (
-                    held.get(intent.symbol, 0) + intent.side.sign * intent.quantity
-                )
-                before_qty, after_qty = held.get(intent.symbol, 0), after[intent.symbol]
+                before_qty = projected.get(intent.symbol, 0)
+                after_qty = before_qty + intent.side.sign * intent.quantity
                 reduces = abs(after_qty) < abs(before_qty) and after_qty * before_qty >= 0
-                gross, net = exposure(after)
-                weight = abs(after_qty) * intent.reference_price / book
+                after_proj = dict(projected)
+                after_proj[intent.symbol] = after_qty
+                after_pess = dict(pessimistic)
+                if not reduces:
+                    # Only propagate exposure increases (never credit unconfirmed reductions).
+                    pess_before = pessimistic.get(intent.symbol, 0)
+                    if before_qty != 0 and after_qty * before_qty < 0:
+                        if abs(after_qty) > abs(pess_before):
+                            after_pess[intent.symbol] = after_qty
+                    else:
+                        after_pess[intent.symbol] = pess_before + intent.side.sign * intent.quantity
+                _, prev_net = worst_exposure(projected, pessimistic)
+                gross, net = worst_exposure(after_proj, after_pess)
+                worst_qty = max(
+                    abs(after_proj.get(intent.symbol, 0)),
+                    abs(after_pess.get(intent.symbol, 0)),
+                )
+                weight = worst_qty * intent.reference_price / book
+                needs_cash = (
+                    confirmed_cash is not None
+                    and not reduces
+                    and intent.side is Side.BUY
+                    and max_gross <= Decimal(1)
+                    and reserved_cash + intent.notional > confirmed_cash
+                )
                 if intent.quantity <= 0:
                     reason = "quantity"
                 elif intent.reference_price < min_price:
@@ -330,8 +370,10 @@ class OrderGate:
                     reason = "position_weight"
                 elif not reduces and gross > max_gross:
                     reason = "gross_exposure"
-                elif not reduces and abs(net) > max_net and abs(net) > abs(exposure(held)[1]):
+                elif not reduces and net > max_net and net > prev_net:
                     reason = "net_exposure"
+                elif needs_cash:
+                    reason = "buying_power"
                 elif (turnover + intent.notional) / book > max_turnover:
                     reason = "turnover"
             except Exception as exc:
@@ -340,7 +382,10 @@ class OrderGate:
                 rejected[intent.intent_id] = reason
                 continue
             allowed.append(intent)
-            held = after
+            projected = after_proj
+            pessimistic = after_pess
+            if not reduces and intent.side is Side.BUY:
+                reserved_cash += intent.notional
             turnover += intent.notional
             session_counts[intent.session] += 1
         return Decision(tuple(allowed), MappingProxyType(rejected))
@@ -391,6 +436,8 @@ class OrderGate:
         pricing: Pricing | Sequence[PricedOrder],
         place: Callable[[PricedOrder], SubmitResult],
         may_send: Callable[[], bool] | None = None,
+        *,
+        raise_on_storage_error: bool = False,
     ) -> dict[str, SendOutcome]:
         """Claim each order durably, then call ``place`` once for each claim won.
 
@@ -399,11 +446,14 @@ class OrderGate:
         ``may_send`` is asked before each claim; once it answers anything but True (or
         raises), no further order is claimed or sent (the engine passes a fresh read of
         its halt row, so a halt raised by another process mid-run stops the batch).
+        When a ``calendar`` is configured, regular market hours are asserted atomically
+        right before each claim is written.
         """
 
         orders = pricing.orders if isinstance(pricing, Pricing) else tuple(pricing)
         outcomes: dict[str, SendOutcome] = {}
         stopped = ""
+        storage_cause: BaseException | None = None
         for order in orders:
             iid, symbol = order.intent_id, order.symbol
             if iid in outcomes:
@@ -416,16 +466,25 @@ class OrderGate:
                     stopped = f"send check failed: {type(exc).__name__}: {exc}"[:200]
                 if not allowed:
                     stopped = stopped or "engine halted"
+            now = self.clock()
+            if not stopped and self.calendar is not None and not self.calendar.is_open(now):
+                stopped = "outside regular trading hours"
             if stopped:
                 outcomes[iid] = SendOutcome(iid, symbol, False, None, stopped)
                 continue
             try:
-                claim = ClaimRecord.for_order(order, self.account_id, self.clock())
+                claim = ClaimRecord.for_order(order, self.account_id, now)
+            except Exception as exc:  # malformed order: isolate per order
+                outcomes[iid] = SendOutcome(iid, symbol, False, None, f"claim failed: {exc}")
+                continue
+            try:
                 won = self.claims.claim_if_absent(
                     claim, session_cap=self.limits.max_orders_per_session
                 )
-            except Exception as exc:  # no durable claim: never send
-                outcomes[iid] = SendOutcome(iid, symbol, False, None, f"claim failed: {exc}")
+            except Exception as exc:  # storage write failure: halt remaining sends
+                stopped = f"claim failed: {type(exc).__name__}: {exc}"[:200]
+                storage_cause = exc
+                outcomes[iid] = SendOutcome(iid, symbol, False, None, stopped)
                 continue
             if not won:
                 try:
@@ -449,7 +508,11 @@ class OrderGate:
                 self.claims.append_result(iid, result, self.clock())
             except Exception as exc:  # the claim stands, so it is still never resent
                 note = f"result not recorded: {exc}"
+                stopped = f"claim result write failed: {type(exc).__name__}: {exc}"[:200]
+                storage_cause = exc
             outcomes[iid] = SendOutcome(iid, symbol, True, result, note)
+        if storage_cause is not None and raise_on_storage_error:
+            raise ClaimStorageError(stopped, outcomes=outcomes) from storage_cause
         return outcomes
 
 

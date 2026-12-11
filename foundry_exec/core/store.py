@@ -48,6 +48,7 @@ class EngineStatus(StrEnum):
     ACTIVE = "ACTIVE"
     SUSPENDED = "SUSPENDED"
     KILLED = "KILLED"
+    FAILED = "FAILED"
 
 
 class StateError(RuntimeError):
@@ -120,7 +121,7 @@ BEGIN SELECT RAISE(ABORT, 'the baseline is written once'); END;
 CREATE TRIGGER IF NOT EXISTS halt_never_deleted BEFORE DELETE ON halt
 BEGIN SELECT RAISE(ABORT, 'the halt row is never deleted'); END;
 CREATE TRIGGER IF NOT EXISTS killed_is_sticky BEFORE UPDATE ON halt
-WHEN OLD.status = 'KILLED' AND NEW.status = 'SUSPENDED'
+WHEN OLD.status = 'KILLED' AND NEW.status IN ('SUSPENDED', 'FAILED')
 BEGIN SELECT RAISE(ABORT, 'KILLED is never downgraded'); END;
 CREATE TRIGGER IF NOT EXISTS only_humans_resume BEFORE UPDATE ON halt
 WHEN NEW.status = 'ACTIVE' AND NEW.actor NOT LIKE 'human:%'
@@ -176,20 +177,88 @@ def _unlock(fd: int) -> None:
 class EngineState:
     """Ledger, halt and audit log in one SQLite file (WAL)."""
 
-    def __init__(self, path: str | Path, *, clock: Clock = system_clock) -> None:
+    def __init__(
+        self, path: str | Path, *, clock: Clock = system_clock, read_only: bool = False
+    ) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._clock = clock
-        with self._db() as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(_SCHEMA)
+        self._read_only = read_only
+        if read_only:
+            if not self.path.is_file():
+                raise StateError(f"no engine state at {self.path} (run `foundry-exec init` first)")
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self._db() as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.executescript(_SCHEMA)
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
+        if self._read_only:
+            if not self.path.is_file():
+                raise StateError(f"no engine state at {self.path} (run `foundry-exec init` first)")
+            base_uri = self.path.resolve().as_uri()
+            try:
+                conn = sqlite3.connect(
+                    f"{base_uri}?mode=ro", uri=True, timeout=30, isolation_level=None
+                )
+            except sqlite3.Error as exc:
+                raise StateError(f"cannot open {self.path} read-only: {exc}") from exc
+            try:
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+            except sqlite3.OperationalError:
+                conn.close()
+                wal = self.path.with_name(self.path.name + "-wal")
+                if wal.is_file() and wal.stat().st_size > 0:
+                    raise StateError(f"cannot open {self.path} read-only with active WAL") from None
+                try:
+                    conn = sqlite3.connect(
+                        f"{base_uri}?mode=ro&immutable=1",
+                        uri=True,
+                        timeout=30,
+                        isolation_level=None,
+                    )
+                except sqlite3.Error as exc:
+                    raise StateError(f"cannot open {self.path} read-only: {exc}") from exc
+            with closing(conn) as db:
+                yield db
+            return
         with closing(sqlite3.connect(self.path, timeout=30, isolation_level=None)) as db:
             db.execute("PRAGMA busy_timeout=30000")
             db.execute("PRAGMA synchronous=FULL")
             yield db
+
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise StateError(f"{self.path} was opened read-only")
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        """Execute a writable state transition inside a ``BEGIN IMMEDIATE`` transaction.
+
+        Acquiring the RESERVED write lock up front prevents SQLITE_BUSY lock-upgrade
+        deadlocks under concurrent WAL readers and writers.
+        """
+
+        self._require_writable()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
+    def _insert_event(
+        self, db: sqlite3.Connection, kind: str, detail: Mapping[str, object]
+    ) -> None:
+        db.execute(
+            "INSERT INTO events (at, kind, detail) VALUES (?, ?, ?)",
+            (self._now(), kind, _json(dict(detail))),
+        )
 
     def _now(self) -> str:
         return require_aware(self._clock(), "clock()").astimezone(UTC).isoformat()
@@ -223,48 +292,50 @@ class EngineState:
     # -- baseline -------------------------------------------------------------------
 
     def initialised(self) -> bool:
-        with self._db() as db:
-            return db.execute("SELECT 1 FROM baseline").fetchone() is not None
+        try:
+            with self._db() as db:
+                return db.execute("SELECT 1 FROM baseline").fetchone() is not None
+        except sqlite3.OperationalError:
+            return False
 
     def initialise(self, snapshot: BrokerSnapshot) -> None:
         """Adopt the broker's current account as the ledger's starting point. Once only."""
 
         positions = [[p.symbol, str(p.quantity), str(p.price)] for p in snapshot.positions]
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                if db.execute("SELECT 1 FROM baseline").fetchone():
-                    raise StateError("state is already initialised; use a new location")
-                db.execute(
-                    "INSERT INTO baseline VALUES (1, ?, ?, ?, ?)",
-                    (
-                        snapshot.account_id,
-                        str(snapshot.cash),
-                        json.dumps(positions),
-                        snapshot.observed_at.astimezone(UTC).isoformat(),
-                    ),
-                )
-                db.execute(
-                    "INSERT INTO halt VALUES (1, ?, '', ?, 'init')",
-                    (EngineStatus.ACTIVE.value, self._now()),
-                )
-                db.execute("COMMIT")
-            except BaseException:
-                if db.in_transaction:
-                    db.execute("ROLLBACK")
-                raise
-        self.event(
-            "initialised",
-            {
-                "account_id": snapshot.account_id,
-                "cash": snapshot.cash,
-                "positions": len(snapshot.positions),
-            },
-        )
+        with self._write_tx() as db:
+            if db.execute("SELECT 1 FROM baseline").fetchone():
+                raise StateError("state is already initialised; use a new location")
+            db.execute(
+                "INSERT INTO baseline VALUES (1, ?, ?, ?, ?)",
+                (
+                    snapshot.account_id,
+                    str(snapshot.cash),
+                    json.dumps(positions),
+                    snapshot.observed_at.astimezone(UTC).isoformat(),
+                ),
+            )
+            db.execute(
+                "INSERT INTO halt VALUES (1, ?, '', ?, 'init')",
+                (EngineStatus.ACTIVE.value, self._now()),
+            )
+            self._insert_event(
+                db,
+                "initialised",
+                {
+                    "account_id": snapshot.account_id,
+                    "cash": snapshot.cash,
+                    "positions": len(snapshot.positions),
+                },
+            )
 
     def account_id(self) -> str:
-        with self._db() as db:
-            row = db.execute("SELECT account_id FROM baseline").fetchone()
+        try:
+            with self._db() as db:
+                row = db.execute("SELECT account_id FROM baseline").fetchone()
+        except sqlite3.OperationalError as exc:
+            raise StateError(
+                f"{self.path} is not initialised: run `foundry-exec init` first"
+            ) from exc
         if row is None:
             raise StateError(f"{self.path} is not initialised: run `foundry-exec init` first")
         return str(row[0])
@@ -310,15 +381,30 @@ class EngineState:
         )
 
     def commit_fills(self, fills: Sequence[Fill]) -> None:
-        """Store cumulative fills. A stored fill only ever grows."""
+        """Store cumulative fills atomically using exact Decimal comparisons.
 
-        with self._db() as db:
+        A stored fill only ever grows. Runs inside ``BEGIN IMMEDIATE`` so concurrent
+        readers or writers cannot trigger SQLITE_BUSY lock-upgrade deadlocks, and
+        compares quantities in Python ``Decimal`` rather than SQLite ``REAL``.
+        """
+
+        self._require_writable()
+        if not fills:
+            return
+        with self._write_tx() as db:
             for f in fills:
+                row = db.execute(
+                    "SELECT quantity FROM fills WHERE order_id = ?", (f.order_id,)
+                ).fetchone()
+                if row is not None and f.quantity < Decimal(str(row[0])):
+                    continue
                 db.execute(
-                    "INSERT INTO fills VALUES (?, ?, ?, ?, ?) ON CONFLICT(order_id) DO UPDATE"
-                    " SET quantity = excluded.quantity, notional = excluded.notional,"
-                    " observed_at = excluded.observed_at"
-                    " WHERE CAST(excluded.quantity AS REAL) >= CAST(fills.quantity AS REAL)",
+                    "INSERT INTO fills VALUES (?, ?, ?, ?, ?)"
+                    " ON CONFLICT(order_id) DO UPDATE SET"
+                    " intent_id = excluded.intent_id,"
+                    " quantity = excluded.quantity,"
+                    " notional = excluded.notional,"
+                    " observed_at = excluded.observed_at",
                     (
                         f.order_id,
                         f.intent_id,
@@ -328,34 +414,39 @@ class EngineState:
                     ),
                 )
 
-    def record_adjustment(self, item: CashAdjustment) -> None:
-        """Append a cash adjustment. The same amount again is a no-op; a different
-        amount under an existing key raises ``LedgerConflictError``."""
-
-        with self._db() as db:
-            row = db.execute("SELECT amount FROM adjustments WHERE key = ?", (item.key,)).fetchone()
-            if row is not None:
-                if Decimal(row[0]) == item.amount:
-                    return
-                raise LedgerConflictError(f"{item.key} already recorded as {row[0]}")
-            db.execute(
-                "INSERT INTO adjustments VALUES (?, ?, ?, ?, ?)",
-                (
-                    item.key,
-                    item.kind,
-                    str(item.amount),
-                    item.observed_at.astimezone(UTC).isoformat(),
-                    _json(dict(item.detail)),
-                ),
-            )
+    def _insert_adjustment(self, db: sqlite3.Connection, item: CashAdjustment) -> None:
+        row = db.execute("SELECT amount FROM adjustments WHERE key = ?", (item.key,)).fetchone()
+        if row is not None:
+            if Decimal(str(row[0])) == item.amount:
+                return
+            raise LedgerConflictError(f"{item.key} already recorded as {row[0]}")
+        db.execute(
+            "INSERT INTO adjustments VALUES (?, ?, ?, ?, ?)",
+            (
+                item.key,
+                item.kind,
+                str(item.amount),
+                item.observed_at.astimezone(UTC).isoformat(),
+                _json(dict(item.detail)),
+            ),
+        )
         if item.kind == "rounding":
             covers = item.detail.get("covers", ())
             fills = len(covers) if isinstance(covers, list | tuple) else 0
-            self.event("rounding_checkpoint", {"fills": fills, "residual": item.amount})
+            self._insert_event(db, "rounding_checkpoint", {"fills": fills, "residual": item.amount})
         else:
-            self.event(
-                "cash_adjustment", {"kind": item.kind, "key": item.key, "amount": item.amount}
+            self._insert_event(
+                db,
+                "cash_adjustment",
+                {"kind": item.kind, "key": item.key, "amount": item.amount},
             )
+
+    def record_adjustment(self, item: CashAdjustment) -> None:
+        """Append a cash adjustment atomically. The same amount again is a no-op; a
+        different amount under an existing key raises ``LedgerConflictError``."""
+
+        with self._write_tx() as db:
+            self._insert_adjustment(db, item)
 
     def record_manual_adjustment(self, amount: object, *, by: str, reason: str) -> CashAdjustment:
         """A human books a cash movement the guard may not infer (``amount > 0`` is a
@@ -363,18 +454,19 @@ class EngineState:
 
         if not by.strip() or not reason.strip():
             raise ValueError("a manual adjustment needs who is recording it and why")
-        with self._db() as db:
+        dec_amount = to_decimal(amount, "amount")
+        with self._write_tx() as db:
             (count,) = db.execute(
                 "SELECT COUNT(*) FROM adjustments WHERE kind = 'manual'"
             ).fetchone()
-        item = CashAdjustment(
-            "manual",
-            f"manual:{count + 1}",
-            to_decimal(amount, "amount"),
-            datetime.fromisoformat(self._now()),
-            {"by": by, "reason": reason},
-        )
-        self.record_adjustment(item)
+            item = CashAdjustment(
+                "manual",
+                f"manual:{count + 1}",
+                dec_amount,
+                datetime.fromisoformat(self._now()),
+                {"by": by, "reason": reason},
+            )
+            self._insert_adjustment(db, item)
         return item
 
     # -- sessions read after their close --------------------------------------------
@@ -390,69 +482,86 @@ class EngineState:
     def mark_settled(self, session: date) -> None:
         """Record that ``session``'s orders were read after its close. Append-only."""
 
-        with self._db() as db:
+        with self._write_tx() as db:
             inserted = db.execute(
                 "INSERT INTO settled_sessions VALUES (?, ?) ON CONFLICT(session) DO NOTHING",
                 (session.isoformat(), self._now()),
             ).rowcount
-        if inserted:
-            self.event("session_settled", {"session": session.isoformat()})
+            if inserted:
+                self._insert_event(db, "session_settled", {"session": session.isoformat()})
 
     # -- halts ----------------------------------------------------------------------
 
     def halt_state(self) -> HaltState:
-        with self._db() as db:
-            row = db.execute("SELECT status, reason, since, actor FROM halt").fetchone()
+        try:
+            with self._db() as db:
+                row = db.execute("SELECT status, reason, since, actor FROM halt").fetchone()
+        except sqlite3.OperationalError as exc:
+            raise StateError(f"{self.path} is not initialised") from exc
         if row is None:
             raise StateError(f"{self.path} is not initialised")
         return HaltState(EngineStatus(row[0]), row[1], datetime.fromisoformat(row[2]), row[3])
 
     def halt(self, status: EngineStatus, reason: str, actor: str = "engine") -> None:
-        """Raise a halt. KILLED is never downgraded; ACTIVE is refused (use resume)."""
+        """Raise a halt atomically. KILLED is never downgraded; ACTIVE is refused."""
 
         status = EngineStatus(status)
         if status is EngineStatus.ACTIVE:
             raise ValueError("automation cannot set ACTIVE; a human resumes with resume()")
         if actor.startswith("human:"):
             raise ValueError("actor names starting with 'human:' are reserved for resume()")
-        current = self.halt_state()
-        if current.status is EngineStatus.KILLED and status is EngineStatus.SUSPENDED:
-            self.event("halt_kept", {"status": "KILLED", "ignored": status.value, "reason": reason})
-            return
-        with self._db() as db:
+        with self._write_tx() as db:
+            row = db.execute("SELECT status FROM halt").fetchone()
+            if row is None:
+                raise StateError(f"{self.path} is not initialised")
+            current = EngineStatus(row[0])
+            if current is EngineStatus.KILLED and status in (
+                EngineStatus.SUSPENDED,
+                EngineStatus.FAILED,
+            ):
+                self._insert_event(
+                    db,
+                    "halt_kept",
+                    {"status": "KILLED", "ignored": status.value, "reason": reason},
+                )
+                return
             db.execute(
                 "UPDATE halt SET status = ?, reason = ?, since = ?, actor = ?",
                 (status.value, reason[:1000], self._now(), actor),
             )
-        self.event("halt", {"status": status.value, "reason": reason, "actor": actor})
+            self._insert_event(
+                db, "halt", {"status": status.value, "reason": reason, "actor": actor}
+            )
 
     def resume(self, *, by: str, reason: str) -> None:
-        """A named human clears a halt after reconciling the account by hand."""
+        """A named human clears a halt atomically after reconciling the account by hand."""
 
         if not isinstance(by, str) or not by.strip():
             raise ValueError("resume needs the name of the human resuming")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("resume needs a reason")
-        previous = self.halt_state()
-        with self._db() as db:
+        with self._write_tx() as db:
+            row = db.execute("SELECT status FROM halt").fetchone()
+            if row is None:
+                raise StateError(f"{self.path} is not initialised")
+            previous = EngineStatus(row[0])
             db.execute(
                 "UPDATE halt SET status = ?, reason = ?, since = ?, actor = ?",
                 (EngineStatus.ACTIVE.value, reason[:1000], self._now(), f"human:{by.strip()}"),
             )
-        self.event(
-            "resume", {"by": by.strip(), "reason": reason, "previous": previous.status.value}
-        )
+            self._insert_event(
+                db,
+                "resume",
+                {"by": by.strip(), "reason": reason, "previous": previous.value},
+            )
 
     # -- events ---------------------------------------------------------------------
 
     def event(self, kind: str, detail: Mapping[str, object]) -> None:
         """Append one audit event. Events are never updated or deleted."""
 
-        with self._db() as db:
-            db.execute(
-                "INSERT INTO events (at, kind, detail) VALUES (?, ?, ?)",
-                (self._now(), kind, _json(dict(detail))),
-            )
+        with self._write_tx() as db:
+            self._insert_event(db, kind, detail)
 
     def events(self, limit: int | None = None, *, since_seq: int = 0) -> list[Event]:
         """Events oldest first; with ``limit``, only the most recent ``limit``."""
@@ -462,8 +571,11 @@ class EngineState:
         if limit is not None:
             query += " LIMIT ?"
             params += (limit,)
-        with self._db() as db:
-            rows = db.execute(query, params).fetchall()
+        try:
+            with self._db() as db:
+                rows = db.execute(query, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            raise StateError(f"{self.path} is not initialised") from exc
         return [
             Event(int(s), datetime.fromisoformat(a), str(k), json.loads(d))
             for s, a, k, d in reversed(rows)

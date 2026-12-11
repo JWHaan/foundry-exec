@@ -311,8 +311,10 @@ class AlpacaPaperBroker:
             if symbol not in wanted:
                 continue
             try:
-                stamp = str(q["t"]).replace("Z", "+00:00")
-                as_of = datetime.fromisoformat(_trim_fraction(stamp))
+                raw_ts = q["t"]
+                if not isinstance(raw_ts, str):
+                    continue
+                as_of = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
                 out[symbol] = Quote(symbol, _num(q["bp"], "bp"), _num(q["ap"], "ap"), as_of)
             except (KeyError, TypeError, ValueError, BrokerError):
                 continue  # omit rather than guess; the gate withholds the order
@@ -411,17 +413,6 @@ def _position(row: Mapping[str, Any]) -> Position:
 
 def _fingerprint(orders: tuple[BrokerOrder, ...]) -> tuple[tuple[str, str, Decimal], ...]:
     return tuple(sorted((o.order_id, o.raw_status, o.filled_qty) for o in orders))
-
-
-def _trim_fraction(stamp: str) -> str:
-    """Alpaca sends nanoseconds; ``fromisoformat`` accepts at most microseconds."""
-
-    if "." not in stamp:
-        return stamp
-    head, _, rest = stamp.partition(".")
-    digits = "".join(ch for ch in rest if ch.isdigit())
-    zone = rest[len(digits) :]
-    return f"{head}.{digits[:6].ljust(6, '0')}{zone}"
 
 
 __all__ = [

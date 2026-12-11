@@ -28,7 +28,9 @@ without writing anything. Every step is appended to the audit event log.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -37,10 +39,11 @@ from typing import Any
 
 from foundry_exec.core.broker import Broker, BrokerError
 from foundry_exec.core.calendar import SessionCalendar, us_equities
-from foundry_exec.core.claims import ClaimStore, SQLiteClaimStore
+from foundry_exec.core.claims import ClaimStorageError, ClaimStore, SQLiteClaimStore
 from foundry_exec.core.data import InMemoryMarketData, MarketData
 from foundry_exec.core.gate import OrderGate, RiskLimits, SendOutcome
 from foundry_exec.core.recon import (
+    Break,
     BreakType,
     Fill,
     GuardResult,
@@ -88,6 +91,7 @@ class CatchUp:
     sessions: tuple[date, ...] = ()
     fills: tuple[Fill, ...] = ()
     unmatched: tuple[str, ...] = ()  # broker order ids with no claim of ours
+    breaks: tuple[tuple[date, Break], ...] = ()  # historical order integrity breaks
 
 
 NO_CATCH_UP = CatchUp()
@@ -226,6 +230,7 @@ class Engine:
             broker.account_id,
             strategy=str(getattr(strategy, "name", "strategy")),
             clock=clock,
+            calendar=self.calendar,
         )
 
     # -- setup ---------------------------------------------------------------------
@@ -327,6 +332,7 @@ class Engine:
         account = self.state.account_id()
         fills: list[Fill] = []
         unmatched: list[str] = []
+        breaks: list[tuple[date, Break]] = []
         for day in days:
             snapshot = self._read_snapshot(day)
             if snapshot.account_id != account:
@@ -335,6 +341,8 @@ class Engine:
             recon = self.guard.reconcile(ledger, snapshot, now)
             fills.extend(recon.new_fills)
             unmatched.extend(recon.unmatched_orders)
+            order_breaks = [b for b in recon.breaks if b.type is BreakType.ORDER_ORPHAN]
+            breaks.extend((day, b) for b in order_breaks)
             if record:
                 self.state.commit_fills(recon.new_fills)
                 self.state.event(
@@ -344,11 +352,12 @@ class Engine:
                         "orders": len(snapshot.orders),
                         "new_fills": len(recon.new_fills),
                         "unmatched": list(recon.unmatched_orders),
+                        "breaks": [b.detail for b in order_breaks],
                     },
                 )
                 if self._final(snapshot, recon):
                     self.state.mark_settled(day)
-        return CatchUp(tuple(days), tuple(fills), tuple(sorted(set(unmatched))))
+        return CatchUp(tuple(days), tuple(fills), tuple(sorted(set(unmatched))), tuple(breaks))
 
     def _check_only(
         self, snapshot: BrokerSnapshot, now: datetime, catch_up: CatchUp
@@ -359,6 +368,8 @@ class Engine:
         result = self.guard.check(ledger, snapshot, now)
         if catch_up.unmatched:
             return GuardResult(Verdict.KILL, result.reconciliation)
+        if catch_up.breaks and result.verdict is Verdict.CLEAN:
+            return GuardResult(Verdict.SUSPEND, result.reconciliation)
         return result
 
     def _reconcile_snapshot(
@@ -385,6 +396,13 @@ class Engine:
                 f"\n  unmatched_broker_order earlier-session broker order {order_id}"
                 " has no claimed intent"
                 for order_id in catch_up.unmatched
+            )
+        if catch_up.breaks:
+            if verdict is Verdict.CLEAN:
+                verdict = Verdict.SUSPEND
+            detail += "".join(
+                f"\n  {b.type.value} earlier-session ({day.isoformat()}) {b.detail}"
+                for day, b in catch_up.breaks
             )
         try:
             for item in result.adjustments:
@@ -449,14 +467,19 @@ class Engine:
         )
         trading = self.calendar.is_trading_day(session)
         closed = self.calendar.is_closed(session, now)
-        checks.append(
-            Check(
-                "session",
-                trading and not closed,
-                f"{session.isoformat()} "
-                + ("closed" if closed else "open or pre-open" if trading else "not a trading day"),
+        is_open_now = self.calendar.is_open(now)
+        if not trading:
+            session_detail = f"{session.isoformat()} not a trading day"
+        elif closed:
+            session_detail = f"{session.isoformat()} closed (after regular hours)"
+        elif is_open_now:
+            session_detail = f"{session.isoformat()} open (regular hours)"
+        else:
+            session_detail = (
+                f"{session.isoformat()} pre-open "
+                f"(orders blocked until {self.calendar.open_time.strftime('%H:%M')} ET)"
             )
-        )
+        checks.append(Check("session", trading and not closed, session_detail))
         try:
             snapshot, catch_up = self._observe(session, now, record=False)
             checks.append(
@@ -481,11 +504,19 @@ class Engine:
                 would += f"; would store {len(catch_up.fills)} fill(s) from earlier sessions"
             if catch_up.unmatched:
                 would += f"; unclaimed earlier-session orders {', '.join(catch_up.unmatched)}"
+            if catch_up.breaks:
+                would += "; earlier-session order breaks: " + "; ".join(
+                    f"{day.isoformat()}: {b.detail}" for day, b in catch_up.breaks
+                )
+            summary_lines = [line.strip() for line in explain(result.reconciliation).splitlines()]
+            recon_detail = (
+                summary_lines[0] if result.verdict is Verdict.CLEAN else "; ".join(summary_lines)
+            )
             checks.append(
                 Check(
                     "reconcile",
                     result.verdict is Verdict.CLEAN,
-                    explain(result.reconciliation).splitlines()[0] + would,
+                    recon_detail + would,
                 )
             )
         except Exception as exc:
@@ -586,10 +617,27 @@ class Engine:
             return report
         if dry_run:
             try:
-                verdict = self._check_only(snapshot, now, catch_up).verdict
-            except Exception:
+                checked_res = self._check_only(snapshot, now, catch_up)
+                verdict = checked_res.verdict
+                detail_lines = [
+                    line.strip() for line in explain(checked_res.reconciliation).splitlines()
+                ]
+                extra = "; ".join(detail_lines[1:]) if len(detail_lines) > 1 else ""
+                if catch_up.unmatched:
+                    extra = (extra + "; " if extra else "") + (
+                        f"unclaimed earlier-session orders: {', '.join(catch_up.unmatched)}"
+                    )
+                if catch_up.breaks:
+                    extra = (extra + "; " if extra else "") + "; ".join(
+                        f"{day.isoformat()}: {b.detail}" for day, b in catch_up.breaks
+                    )
+            except Exception as exc:
                 verdict = Verdict.SUSPEND
-            report.guard.append(f"pre-trade {verdict.value} (dry run, not recorded)")
+                extra = f"{type(exc).__name__}: {exc}"
+            note = f"pre-trade {verdict.value} (dry run, not recorded)"
+            if extra and verdict is not Verdict.CLEAN:
+                note += f": {extra}"
+            report.guard.append(note)
             if verdict is not Verdict.CLEAN:
                 report.status, report.reason = "no_orders", f"pre-trade reconcile: {verdict.value}"
                 return report
@@ -711,7 +759,11 @@ class Engine:
             for iid, (planned, approved, why) in decision.shrunk.items()
         }
         checked = self.gate.risk_check(
-            decision.allowed, positions=positions, prices=prices, book_value=book
+            decision.allowed,
+            positions=positions,
+            prices=prices,
+            book_value=book,
+            cash=snapshot.cash,
         )
         pricing = self.gate.price(checked.allowed, fresh)
         report.rejected = {
@@ -732,6 +784,30 @@ class Engine:
         ]
         if dry_run:
             report.status = "dry_run"
+            quote_faults = [
+                k
+                for k, v in sorted(report.rejected.items())
+                if v in ("no_price", "no_quote", "stale_quote", "bad_quote")
+                or v.startswith("invalid:")
+            ]
+            risk_or_audit_faults = [
+                f"{planned_by_id[k].symbol if k in planned_by_id else k}: {v}"
+                for k, v in sorted(report.rejected.items())
+                if v not in ("below_rebalance_band", "vetoed")
+            ]
+            if not pricing.orders:
+                if judgment.pause:
+                    report.reason = "judge paused the session"
+                elif quote_faults:
+                    report.reason = f"no usable quotes for targets: {', '.join(quote_faults[:10])}"
+                elif risk_or_audit_faults:
+                    report.reason = "all planned orders rejected: " + "; ".join(
+                        risk_or_audit_faults[:5]
+                    )
+                else:
+                    report.reason = "nothing to trade"
+            elif not self.calendar.is_open(self.clock()):
+                report.reason = "outside regular trading hours (would not send live)"
             return report
         self.state.event(
             "plan",
@@ -749,11 +825,50 @@ class Engine:
         )
         if not pricing.orders:
             report.status = "no_orders"
-            report.reason = "judge paused the session" if judgment.pause else "nothing to trade"
+            quote_faults = [
+                k
+                for k, v in sorted(report.rejected.items())
+                if v in ("no_price", "no_quote", "stale_quote", "bad_quote")
+                or v.startswith("invalid:")
+            ]
+            if judgment.pause:
+                report.reason = "judge paused the session"
+            elif quote_faults:
+                report.reason = f"no usable quotes for targets: {', '.join(quote_faults[:10])}"
+            else:
+                report.reason = "nothing to trade"
             return report
 
-        # -- claim, then send once (each send re-reads the halt row first)
-        report.outcomes = self.gate.execute(pricing, self.broker.place, self._may_send)
+        # -- claim, then send once (each send re-reads halt & market hours atomically)
+        try:
+            report.outcomes = self.gate.execute(
+                pricing, self.broker.place, self._may_send, raise_on_storage_error=True
+            )
+        except ClaimStorageError as exc:
+            report.outcomes = dict(exc.outcomes)
+            for order in pricing.orders:
+                outcome = report.outcomes.get(order.intent_id)
+                if outcome is None:
+                    continue
+                with suppress(OSError, sqlite3.Error):
+                    self.state.event(
+                        "send" if outcome.sent else "not_sent",
+                        {
+                            "intent_id": order.intent_id,
+                            "symbol": order.symbol,
+                            "side": order.side.value,
+                            "quantity": order.quantity,
+                            "limit": order.limit_text,
+                            "outcome": outcome.summary,
+                        },
+                    )
+            with suppress(OSError, sqlite3.Error):
+                self.state.event("claim_storage_error", {"error": str(exc)})
+            with suppress(OSError, sqlite3.Error):
+                self.state.halt(EngineStatus.FAILED, str(exc))
+            report.status = "failed"
+            report.reason = str(exc)[:500]
+            return report
         for order in pricing.orders:
             outcome = report.outcomes[order.intent_id]
             self.state.event(
@@ -767,13 +882,32 @@ class Engine:
                     "outcome": outcome.summary,
                 },
             )
-        report.status = "traded"
-        if not any(o.sent for o in report.outcomes.values()) and any(
-            o.reason == "engine halted" for o in report.outcomes.values()
-        ):
+        if any(o.sent for o in report.outcomes.values()):
+            report.status = "traded"
+        elif any(o.reason == "engine halted" for o in report.outcomes.values()):
             halt = self.state.halt_state()
             report.status = "halted"
             report.reason = f"halted before sending: {halt.status.value}: {halt.reason}"[:500]
+        elif any(o.reason == "outside regular trading hours" for o in report.outcomes.values()):
+            report.status = "no_orders"
+            report.reason = "outside regular trading hours"
+            return report
+        elif any(o.reason.startswith("send check failed") for o in report.outcomes.values()):
+            why = next(
+                o.reason
+                for o in report.outcomes.values()
+                if o.reason.startswith("send check failed")
+            )
+            with suppress(OSError, sqlite3.Error):
+                self.state.halt(EngineStatus.FAILED, why)
+            report.status = "failed"
+            report.reason = why
+            return report
+        else:
+            reasons = sorted({o.reason for o in report.outcomes.values() if o.reason})
+            report.status = "no_orders"
+            report.reason = "; ".join(reasons) if reasons else "no orders sent"
+            return report
 
         # -- post-trade reconcile
         try:

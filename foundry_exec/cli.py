@@ -40,6 +40,7 @@ import argparse
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 from foundry_exec import __version__
@@ -55,15 +56,31 @@ from foundry_exec.config import (
     load_reviewers,
     load_strategy,
     persist_broker,
+    refresh_simulated,
 )
 from foundry_exec.core.audit_log import format_events
 from foundry_exec.core.broker import Broker, BrokerError
 from foundry_exec.core.calendar import us_equities
-from foundry_exec.core.engine import LOCK_HELD, Engine, SessionReport, open_state_folder
+from foundry_exec.core.engine import (
+    LOCK_HELD,
+    Check,
+    Engine,
+    PreflightReport,
+    SessionReport,
+    open_state_folder,
+)
 from foundry_exec.core.recon import Verdict
+from foundry_exec.core.simulated import SimulatedBroker
 from foundry_exec.core.store import EngineState, EngineStatus, StateError
 from foundry_exec.core.strategy import Strategy, StrategyContext
-from foundry_exec.core.types import Clock, SubmitStatus, system_clock
+from foundry_exec.core.types import (
+    BrokerSnapshot,
+    Clock,
+    PricedOrder,
+    SubmitResult,
+    SubmitStatus,
+    system_clock,
+)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -110,18 +127,22 @@ def _config(args: argparse.Namespace) -> Config:
 def _require_state(folder: Path) -> None:
     """Refuse a state folder ``init`` has not created, before anything is written."""
 
-    for name in ("state.sqlite", "claims.sqlite"):
-        if not (folder / name).is_file():
-            raise StateError(f"no engine state in {folder} (run `foundry-exec init` first)")
+    if not folder.is_dir():
+        raise StateError(f"no engine state in {folder} (run `foundry-exec init` first)")
+    missing = [name for name in ("state.sqlite", "claims.sqlite") if not (folder / name).is_file()]
+    if missing:
+        raise StateError(
+            f"no engine state in {folder}: missing {', '.join(missing)} "
+            "(run `foundry-exec init` first)"
+        )
 
 
-def _state_only(args: argparse.Namespace) -> EngineState:
+def _state_only(args: argparse.Namespace, *, read_only: bool = False) -> EngineState:
     """The engine state for ``status``/``resume``: from ``--state`` or the config."""
 
     folder = Path(args.state) if args.state else _config(args).state
-    if not (folder / "state.sqlite").is_file():
-        raise StateError(f"no engine state in {folder} (run `foundry-exec init` first)")
-    return open_state_folder(folder)[1]
+    _require_state(folder)
+    return EngineState(folder / "state.sqlite", read_only=read_only)
 
 
 def command_clock(config: Config) -> Clock:
@@ -171,12 +192,21 @@ def _halted(state: EngineState) -> bool:
 def session_exit_code(report: SessionReport, state: EngineState) -> int:
     """Map one session's outcome to an exit code (see the module docstring)."""
 
+    if report.status == "failed":
+        return EXIT_ERROR
+    if any(
+        o.reason.startswith(("claim failed", "send check failed", "claim result write failed"))
+        for o in report.outcomes.values()
+    ):
+        return EXIT_ERROR
     if report.status == "halted" or _halted(state):
         return EXIT_HALTED
     if report.status == "strategy_error":
         return EXIT_DEGRADED
     if report.status == "skipped" and report.reason == LOCK_HELD:
         return EXIT_DEGRADED  # another run holds the lock: this one did nothing
+    if any(o.reason == "outside regular trading hours" for o in report.outcomes.values()):
+        return EXIT_DEGRADED
     if any(g.startswith(_POST_TRADE_UNAVAILABLE) for g in report.guard):
         return EXIT_DEGRADED  # nothing confirmed what the sends did
     if any(
@@ -187,6 +217,12 @@ def session_exit_code(report: SessionReport, state: EngineState) -> int:
     if any(note.startswith(_REVIEW_FALLBACK) for note in report.review):
         return EXIT_DEGRADED  # a reviewer failed and its conservative fallback applied
     if report.status == "no_orders" and not report.reason.startswith(_BENIGN_NO_ORDERS):
+        return EXIT_DEGRADED
+    if (
+        report.status == "dry_run"
+        and report.reason
+        and not report.reason.startswith(_BENIGN_NO_ORDERS)
+    ):
         return EXIT_DEGRADED
     return EXIT_OK
 
@@ -261,18 +297,66 @@ def cmd_check(args: argparse.Namespace) -> int:
     symbols = sorted(set(strategy.universe if strategy else ()) | snap.held_symbols())
     quotes = broker.quotes(symbols) if symbols else {}
     _say(f"quotes: {len(quotes)}/{len(symbols)} symbols answered")
+    state_missing = False
     try:
         _require_state(config.state)
-        halt = EngineState(config.state / "state.sqlite").halt_state()
+        state = EngineState(config.state / "state.sqlite", read_only=True)
+        bound = state.account_id()
+        halt = state.halt_state()
     except StateError:
+        state_missing = True
         _say(f"engine state {config.state}: not initialised (run `foundry-exec init`)")
     else:
-        _say(f"engine state {config.state}: {halt.status.value}")
+        if bound != broker.account_id:
+            _warn(
+                f"error: state in {config.state} belongs to account {bound}, "
+                f"broker is {broker.account_id}"
+            )
+            return EXIT_ERROR
+        _say(
+            f"engine state {config.state}: {halt.status.value}"
+            + (
+                f" ({halt.reason})"
+                if halt.reason and halt.status is not EngineStatus.ACTIVE
+                else ""
+            )
+        )
         if halt.status is not EngineStatus.ACTIVE:
+            _say(
+                "action: inspect with `foundry-exec status` and clear with "
+                "`foundry-exec resume --by NAME --reason TEXT`"
+            )
             return EXIT_HALTED
-    if not config.strategy:
+    if state_missing or not config.strategy:
         return EXIT_DEGRADED
     return EXIT_OK
+
+
+def _preflight_actions(report: PreflightReport) -> list[str]:
+    hints: list[str] = []
+    for check in report.checks:
+        if check.ok:
+            continue
+        if check.name == "strategy":
+            hints.append('set `strategy = "file.py:Class"` in your config before running')
+        elif check.name == "account":
+            hints.append("verify the state folder matches the configured broker account")
+        elif check.name == "halt":
+            hints.append(
+                "inspect with `foundry-exec status` and clear with "
+                "`foundry-exec resume --by NAME --reason TEXT`"
+            )
+        elif check.name == "session":
+            hints.append("wait for regular US market hours (09:30-16:00 ET, trading days)")
+        elif check.name == "broker":
+            hints.append("check broker credentials, connectivity, and account status")
+        elif check.name == "reconcile":
+            hints.append(
+                "resolve the broker/ledger break (run `foundry-exec reconcile` to record/inspect)"
+            )
+        elif check.name == "quotes":
+            hints.append("verify market data feed and quote freshness for the strategy universe")
+    return hints
 
 
 def cmd_preflight(args: argparse.Namespace) -> int:
@@ -281,11 +365,51 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     clock = command_clock(config)
     engine = _engine(config, build_broker(config, clock), strategy, clock=clock)
     report = engine.preflight()
+    if strategy is None:
+        report = PreflightReport(
+            (
+                *report.checks,
+                Check(
+                    "strategy",
+                    False,
+                    'none configured (set `strategy = "file.py:Class"` in config)',
+                ),
+            )
+        )
     _say(report.summary())
     if not report.ok:
-        halt = next((c for c in report.checks if c.name == "halt"), None)
-        return EXIT_HALTED if halt is not None and not halt.ok else EXIT_DEGRADED
+        for hint in _preflight_actions(report):
+            _say(f"  action: {hint}")
+        failed = {c.name for c in report.checks if not c.ok}
+        if "halt" in failed:
+            return EXIT_HALTED
+        if failed & {"account", "broker"}:
+            return EXIT_ERROR
+        return EXIT_DEGRADED
     return EXIT_OK
+
+
+def _sync_simulated_for_run(config: Config, broker: SimulatedBroker) -> None:
+    """Keep a CLI-managed simulated broker synchronised inside the engine's run lock."""
+
+    refreshed = False
+    orig_snapshot = broker.snapshot
+    orig_place = broker.place
+
+    def synced_snapshot(session: date) -> BrokerSnapshot:
+        nonlocal refreshed
+        if not refreshed:
+            refresh_simulated(config, broker)
+            refreshed = True
+        return orig_snapshot(session)
+
+    def synced_place(order: PricedOrder) -> SubmitResult:
+        result = orig_place(order)
+        persist_broker(config, broker)
+        return result
+
+    broker.snapshot = synced_snapshot  # type: ignore[method-assign]
+    broker.place = synced_place  # type: ignore[method-assign]
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -295,12 +419,25 @@ def cmd_run(args: argparse.Namespace) -> int:
     strategy = load_strategy(config.strategy, config.base)
     clock = command_clock(config)
     broker = build_broker(config, clock)
+    if not args.dry_run and isinstance(broker, SimulatedBroker):
+        _sync_simulated_for_run(config, broker)
     engine = _engine(config, broker, strategy, clock=clock, reviewers=True)
     report = engine.run_session(dry_run=args.dry_run)
-    if not args.dry_run:
+    if not args.dry_run and report.status != "skipped":
         persist_broker(config, broker)
     _say(report.summary())
-    return session_exit_code(report, engine.state)
+    code = session_exit_code(report, engine.state)
+    if code == EXIT_HALTED:
+        _say(
+            "  state: HALTED (inspect with `foundry-exec status`; "
+            "clear with `foundry-exec resume --by NAME --reason TEXT`)"
+        )
+    elif code == EXIT_ERROR:
+        _warn(f"fatal: {report.reason or report.status}")
+    elif code == EXIT_DEGRADED:
+        detail = report.reason or "; ".join(report.review) or "; ".join(report.guard)
+        _say(f"  state: DEGRADED ({detail})" if detail else "  state: DEGRADED")
+    return code
 
 
 def cmd_reconcile(args: argparse.Namespace) -> int:
@@ -309,7 +446,6 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     broker = build_broker(config, clock)
     engine = _engine(config, broker, clock=clock)
     verdict = engine.end_of_day() if args.end_of_day else engine.reconcile("manual_reconcile")
-    persist_broker(config, broker)
     label = "end_of_day" if args.end_of_day else "manual_reconcile"
     recorded = [e for e in engine.state.events(10) if e.kind == label]
     _say(str(recorded[-1].detail.get("detail", "")) if recorded else f"verdict {verdict.value}")
@@ -322,7 +458,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    state = _state_only(args)
+    state = _state_only(args, read_only=True)
     halt = state.halt_state()
     _say(
         f"account {state.account_id()}  status {halt.status.value}  since "
@@ -335,7 +471,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
-    state = _state_only(args)
+    state = _state_only(args, read_only=False)
     previous = state.halt_state().status
     state.resume(by=args.by, reason=args.reason)
     _say(f"resumed by {args.by.strip()}: {previous.value} -> ACTIVE")

@@ -17,6 +17,7 @@ from foundry_exec.core.calendar import ET, SessionCalendar, us_equities
 from foundry_exec.core.claims import (
     ClaimError,
     ClaimRecord,
+    ClaimStorageError,
     ClaimStore,
     ResultRecord,
     SQLiteClaimStore,
@@ -62,7 +63,7 @@ from foundry_exec.core.types import (
     SubmitStatus,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "ET",
@@ -83,6 +84,7 @@ __all__ = [
     "Check",
     "ClaimError",
     "ClaimRecord",
+    "ClaimStorageError",
     "ClaimStore",
     "Engine",
     "EngineState",

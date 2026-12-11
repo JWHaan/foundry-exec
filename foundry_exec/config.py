@@ -37,16 +37,21 @@ engine's: the engine's own records stay in the SQLite files.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import json
+import os
 import sys
+import tempfile
 import tomllib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from foundry_exec.core.broker import Broker
 from foundry_exec.core.calendar import ET
@@ -54,6 +59,7 @@ from foundry_exec.core.data import InMemoryMarketData, MarketData, load_csv
 from foundry_exec.core.gate import RiskLimits
 from foundry_exec.core.review import Auditor, Judge
 from foundry_exec.core.simulated import SimulatedBroker
+from foundry_exec.core.store import StateError
 from foundry_exec.core.strategy import Strategy
 from foundry_exec.core.types import Clock, system_clock
 
@@ -300,8 +306,51 @@ def load_data(config: Config) -> MarketData:
 # ------------------------------------------------------------------------ brokers
 
 
+@dataclass(frozen=True, slots=True)
+class _SimMeta:
+    path: Path
+    disk_digest: str | None
+    loaded_state: dict[str, Any] | None
+
+
+_SIM_META: WeakKeyDictionary[SimulatedBroker, _SimMeta] = WeakKeyDictionary()
+
+
 def _sim_path(config: Config) -> Path:
     return config.state / SIM_FILE
+
+
+@contextmanager
+def _sim_lock(path: Path) -> Iterator[None]:
+    """Exclusive advisory file lock serialising reads and writes of ``simulated_broker.json``."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _new_simulated(config: Config, clock: Clock) -> SimulatedBroker:
@@ -321,6 +370,24 @@ def _new_simulated(config: Config, clock: Clock) -> SimulatedBroker:
     )
 
 
+def _restore_from_disk(path: Path, broker: SimulatedBroker) -> None:
+    raw = path.read_bytes()
+    saved = json.loads(raw.decode("utf-8"))
+    if saved.get("account_id") != broker.account_id:
+        raise ConfigError(
+            f"{path} is for account {saved.get('account_id')!r}, config says "
+            f"{broker.account_id!r}; use a new state folder"
+        )
+    try:
+        broker.restore_state(saved)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ConfigError(f"{path} is not a valid saved simulated account: {exc}") from exc
+    today = broker.clock().astimezone(ET).date()
+    for session in sorted({o.session for o in broker.orders if o.session < today}):
+        broker.close_session(session)
+    _SIM_META[broker] = _SimMeta(path, hashlib.sha256(raw).hexdigest(), broker.export_state())
+
+
 def load_simulated(config: Config, clock: Clock = system_clock) -> SimulatedBroker:
     """The simulated broker, restored from ``<state>/simulated_broker.json`` if saved.
 
@@ -331,32 +398,59 @@ def load_simulated(config: Config, clock: Clock = system_clock) -> SimulatedBrok
     broker = _new_simulated(config, clock)
     path = _sim_path(config)
     if not path.is_file():
+        _SIM_META[broker] = _SimMeta(path, None, None)
         return broker
-    saved = json.loads(path.read_text(encoding="utf-8"))
-    if saved.get("account_id") != broker.account_id:
-        raise ConfigError(
-            f"{path} is for account {saved.get('account_id')!r}, config says "
-            f"{broker.account_id!r}; use a new state folder"
-        )
-    try:
-        broker.restore_state(saved)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ConfigError(f"{path} is not a valid saved simulated account: {exc}") from exc
-    today = clock().astimezone(ET).date()
-    for session in sorted({o.session for o in broker.orders if o.session < today}):
-        broker.close_session(session)
+    with _sim_lock(path):
+        if not path.is_file():
+            _SIM_META[broker] = _SimMeta(path, None, None)
+            return broker
+        _restore_from_disk(path, broker)
     return broker
 
 
+def refresh_simulated(config: Config, broker: SimulatedBroker) -> None:
+    """Reload ``broker`` from disk under the simulator lock, keeping config prices."""
+
+    path = _sim_path(config)
+    if not path.is_file():
+        return
+    with _sim_lock(path):
+        if path.is_file():
+            _restore_from_disk(path, broker)
+
+
 def save_simulated(config: Config, broker: SimulatedBroker) -> None:
-    """Write the simulated account next to the engine's state (atomic replace)."""
+    """Write the simulated account next to the engine's state (locked atomic replace).
+
+    Refuses to overwrite a file that changed concurrently since ``broker`` was loaded,
+    and skips writing when ``broker`` has no mutations relative to the loaded snapshot.
+    """
 
     payload = broker.export_state()
     path = _sim_path(config)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
+    with _sim_lock(path):
+        disk_digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        meta = _SIM_META.get(broker)
+        if meta is not None and meta.path == path:
+            if meta.loaded_state is not None and payload == meta.loaded_state and disk_digest:
+                return
+            if disk_digest != meta.disk_digest:
+                raise StateError(
+                    f"{path} changed concurrently since it was loaded; refusing to overwrite"
+                )
+        data = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".simulated_broker.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        _SIM_META[broker] = _SimMeta(path, hashlib.sha256(data).hexdigest(), payload)
 
 
 def build_broker(config: Config, clock: Clock = system_clock) -> Broker:
@@ -469,5 +563,6 @@ __all__ = [
     "parse_config",
     "parse_limits",
     "persist_broker",
+    "refresh_simulated",
     "save_simulated",
 ]

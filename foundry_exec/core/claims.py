@@ -13,13 +13,14 @@ other backend (Postgres, Redis, ...) must pass
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from types import MappingProxyType
+from typing import Any, Protocol, runtime_checkable
 
 from foundry_exec.core.types import (
     Clock,
@@ -35,6 +36,14 @@ from foundry_exec.core.types import (
 
 class ClaimError(RuntimeError):
     """A claim-store operation was refused (e.g. a result for an intent never claimed)."""
+
+
+class ClaimStorageError(ClaimError):
+    """A durable claim or result write failed (e.g. I/O or database error)."""
+
+    def __init__(self, message: str, *, outcomes: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.outcomes: Mapping[str, Any] = MappingProxyType(dict(outcomes or {}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,42 +194,45 @@ class SQLiteClaimStore:
     def claim_if_absent(self, claim: ClaimRecord, session_cap: int | None = None) -> bool:
         if session_cap is not None and session_cap < 0:
             raise ValueError("session_cap must be non-negative")
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")  # serialises claimers across processes
-            try:
-                exists = db.execute(
-                    "SELECT 1 FROM claims WHERE intent_id = ?", (claim.intent_id,)
-                ).fetchone()
-                if exists is not None:
-                    db.execute("ROLLBACK")
-                    return False
-                if session_cap is not None:
-                    (count,) = db.execute(
-                        "SELECT COUNT(*) FROM claims WHERE session = ?",
-                        (claim.session.isoformat(),),
+        try:
+            with self._connect() as db:
+                db.execute("BEGIN IMMEDIATE")  # serialises claimers across processes
+                try:
+                    exists = db.execute(
+                        "SELECT 1 FROM claims WHERE intent_id = ?", (claim.intent_id,)
                     ).fetchone()
-                    if count >= session_cap:
+                    if exists is not None:
                         db.execute("ROLLBACK")
                         return False
-                db.execute(
-                    "INSERT INTO claims VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        claim.intent_id,
-                        claim.session.isoformat(),
-                        claim.account_id,
-                        claim.symbol,
-                        claim.side.value,
-                        claim.quantity,
-                        format(claim.limit_price, "f"),
-                        claim.claimed_at.astimezone(UTC).isoformat(),
-                    ),
-                )
-                db.execute("COMMIT")
-                return True
-            except BaseException:
-                if db.in_transaction:
-                    db.execute("ROLLBACK")
-                raise
+                    if session_cap is not None:
+                        (count,) = db.execute(
+                            "SELECT COUNT(*) FROM claims WHERE session = ?",
+                            (claim.session.isoformat(),),
+                        ).fetchone()
+                        if count >= session_cap:
+                            db.execute("ROLLBACK")
+                            return False
+                    db.execute(
+                        "INSERT INTO claims VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            claim.intent_id,
+                            claim.session.isoformat(),
+                            claim.account_id,
+                            claim.symbol,
+                            claim.side.value,
+                            claim.quantity,
+                            format(claim.limit_price, "f"),
+                            claim.claimed_at.astimezone(UTC).isoformat(),
+                        ),
+                    )
+                    db.execute("COMMIT")
+                    return True
+                except BaseException:
+                    if db.in_transaction:
+                        db.execute("ROLLBACK")
+                    raise
+        except (sqlite3.Error, OSError) as exc:
+            raise ClaimStorageError(f"claim write failed: {exc}") from exc
 
     def append_result(
         self, intent_id: str, result: SubmitResult, at: datetime | None = None
@@ -228,30 +240,35 @@ class SQLiteClaimStore:
         recorded = require_aware(at if at is not None else self._clock(), "at")
         if result.status is SubmitStatus.CLAIMED:  # pragma: no cover - SubmitResult refuses
             raise ClaimError("a result cannot be 'claimed'")
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                if (
-                    db.execute("SELECT 1 FROM claims WHERE intent_id = ?", (intent_id,)).fetchone()
-                    is None
-                ):
-                    raise ClaimError(f"{intent_id} was never claimed")
-                db.execute(
-                    "INSERT INTO results (intent_id, status, broker_order_id, message,"
-                    " recorded_at) VALUES (?, ?, ?, ?, ?)",
-                    (
-                        intent_id,
-                        result.status.value,
-                        result.broker_order_id,
-                        result.message[:500],
-                        recorded.astimezone(UTC).isoformat(),
-                    ),
-                )
-                db.execute("COMMIT")
-            except BaseException:
-                if db.in_transaction:
-                    db.execute("ROLLBACK")
-                raise
+        try:
+            with self._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    if (
+                        db.execute(
+                            "SELECT 1 FROM claims WHERE intent_id = ?", (intent_id,)
+                        ).fetchone()
+                        is None
+                    ):
+                        raise ClaimError(f"{intent_id} was never claimed")
+                    db.execute(
+                        "INSERT INTO results (intent_id, status, broker_order_id, message,"
+                        " recorded_at) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            intent_id,
+                            result.status.value,
+                            result.broker_order_id,
+                            result.message[:500],
+                            recorded.astimezone(UTC).isoformat(),
+                        ),
+                    )
+                    db.execute("COMMIT")
+                except BaseException:
+                    if db.in_transaction:
+                        db.execute("ROLLBACK")
+                    raise
+        except (sqlite3.Error, OSError) as exc:
+            raise ClaimStorageError(f"result write failed: {exc}") from exc
 
     # -- reads -----------------------------------------------------------------------
 
@@ -316,4 +333,11 @@ class SQLiteClaimStore:
         return SubmitStatus.CLAIMED if row is None else SubmitStatus(str(row[0]))
 
 
-__all__ = ["ClaimError", "ClaimRecord", "ClaimStore", "ResultRecord", "SQLiteClaimStore"]
+__all__ = [
+    "ClaimError",
+    "ClaimRecord",
+    "ClaimStorageError",
+    "ClaimStore",
+    "ResultRecord",
+    "SQLiteClaimStore",
+]
