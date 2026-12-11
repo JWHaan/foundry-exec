@@ -227,15 +227,16 @@ from foundry_exec import Engine, SimulatedBroker, open_state_folder
 prices = {"AAPL": 230, "MSFT": 440, "NVDA": 140, "AMZN": 210, "GOOGL": 175}
 broker = SimulatedBroker(cash=100_000, prices=prices, seed=1)
 claims, state = open_state_folder("foundry-state")  # claims.sqlite and state.sqlite
-engine = Engine(Momentum(), broker, claims, state, data=data)  # data: see Market data
+engine = Engine(Momentum(), broker, claims, state)  # add data=... to feed ctx.history()
 engine.initialise()  # once: adopt the account as the ledger baseline
 print(engine.preflight().summary())
 print(engine.run_session().summary())
 print(engine.end_of_day())
 ```
 
-Outside US market hours, or with no history in `data`, the session reports why it did
-not trade (for example `nothing to trade` or `session already closed`). To do the same
+Without `data` (see [Market data](#market-data)), `ctx.history()` is empty and Momentum
+holds nothing. Outside US market hours, or with no history, the session reports why it
+did not trade (for example `nothing to trade` or `session already closed`). To do the same
 from the command line, run `foundry-exec init`. It writes a config file
 and a starter strategy (see [Command line](#command-line)).
 
@@ -498,6 +499,13 @@ foundry-exec reconcile [--end-of-day]       reconcile the ledger against the bro
 foundry-exec status [--events N]            halt state and recent audit events
 foundry-exec resume --by NAME --reason TEXT a named human clears a halt
 ```
+
+`run` trades only during a US regular session, weekdays 09:30 to 16:00 New York time,
+even with the simulated broker. Outside those hours it exits 0 with
+`session already closed`, and `preflight` reports the closed session. No holiday table
+ships with the package. `foundry-exec demo` and the
+[60-second quickstart](#60-second-quickstart) run on their own simulated clock, so they
+trade at any time of day.
 
 Every command except `demo` reads `--config` (default `./foundry-exec.toml`). `status`
 and `resume` also accept `--state DIR` without a config file. Only `init` creates the
